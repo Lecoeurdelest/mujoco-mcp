@@ -1,0 +1,151 @@
+# External-project integration
+
+The boundary is: your application makes decisions; this MCP owns MuJoCo model/data sessions and advances physics. No KaizenHand-specific FSM, connector model, incident database, approval workflow, dashboard, or hardware driver is implemented here.
+
+## Start and connect
+
+From this checkout:
+
+```bash
+make install
+make server-headless PORT=8001
+```
+
+Use `http://127.0.0.1:8001/mcp` with a Streamable HTTP MCP client. This URL is not a REST API or dashboard, and localhost is reachable only on the server machine. The headless target starts no viewer and loads no model. Multiple independent sessions are supported; they are shared between clients of the same server, not private per connection. Give each experiment runner its own session, and serialize control calls within that session.
+
+For stdio, launch `/absolute/path/to/mujoco-mcp/.venv/bin/python -m mujoco_mcp.server`; the client owns that server's lifetime. Use `start.sh` instead if you need the native viewer on macOS. The server controls its own MuJoCo instance/window, not a previously opened standalone DMG app.
+
+Here is a runnable HTTP client for the bundled contact model. Run it in the checkout's `.venv`, or install the `mcp` v1 Python SDK in the consuming project's environment. The 20 N threshold here only demonstrates stopping; it is not a recommended insertion-force limit.
+
+```python
+import asyncio
+import json
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+async def main():
+    async with streamable_http_client("http://127.0.0.1:8001/mcp") as (read, write, _):
+        async with ClientSession(read, write) as client:
+            await client.initialize()
+
+            async def call(name, **arguments):
+                result = await client.call_tool(name, arguments)
+                if result.isError:
+                    raise RuntimeError(result.content[0].text)
+                return json.loads(result.content[0].text)
+
+            model = await call("mujoco_load_model", sample="box_drop")
+            # For your model, replace sample= with file_path="/absolute/path/to/scene.xml".
+            sid = model["session_id"]
+            try:
+                await call("mujoco_configure_experiment", session_id=sid, config={
+                    "seed": 42,
+                    "geom_friction": {
+                        "floor": [0.6, 0.005, 0.0001],
+                        "box_geom": [0.6, 0.005, 0.0001],
+                    },
+                    "sensor_noise_std": {"box_pos": 0.001},
+                    "metadata": {"trial_id": "contact-demo-42"},
+                })
+                start = await call("mujoco_get_snapshot", session_id=sid)
+                trial = await call("mujoco_step_guarded", session_id=sid,
+                                   body_name="box", force_limit=20,
+                                   nsteps=1000, record_every=25)
+                print("Force guard:", trial["guard"])
+                print("Source:", trial["provenance"]["source_type"])
+                print("Recorded frames:", len(trial["trace"]))
+                # Persist start, trial, provenance and your decisions in YOUR project.
+                # A force stop blocks further steps, including ordinary mujoco_step.
+                await call("mujoco_restore_snapshot", session_id=sid, snapshot=start)
+                replay = await call("mujoco_step_guarded", session_id=sid,
+                                    body_name="box", force_limit=20,
+                                    nsteps=1000, record_every=25)
+                assert replay["trace_hash"] == trial["trace_hash"]
+            finally:
+                await call("mujoco_close_session", session_id=sid)
+
+
+asyncio.run(main())
+```
+
+For an actuated model, pass `ctrl=[...]` in model actuator order or `ctrl={"actuator_name": value}`. `mujoco_model_info` supplies actuator ranges, joint state addresses, sensor names, geom/contact-pair names, and mocap bodies. Define stable names in the MJCF for anything you want to configure by name.
+
+## Reproducible conditions
+
+`mujoco_configure_experiment` accepts a complete configuration, **not a patch**. It validates the configuration before committing, resets the session to its seeded start, and clears prior errors/force stops. Close the viewer first; reopen it afterwards if needed. Omitted options revert to the original loaded model defaults, not the previous experiment. `mujoco_reset` without a keyframe restores this realized seeded start, including actuator bias and mocap poses. An explicit keyframe overrides that start while retaining the configured friction, bias and observation noise.
+
+| Config field | Meaning |
+|---|---|
+| `seed` | Integer 0…2³²−1, default 0 |
+| `joint_offsets` | Named hinge/slide joint → additive initial offset from model `qpos0`; radians/meters |
+| `joint_noise_std` | Named hinge/slide joint → nonnegative Gaussian initial-position standard deviation |
+| `mocap_positions` | Named mocap body → absolute world `[x,y,z]`, meters |
+| `mocap_quaternions` | Named mocap body → unit quaternion `[w,x,y,z]` |
+| `geom_friction` | Named geom → three nonnegative coefficients `[sliding,torsional,rolling]` |
+| `pair_friction` | Named explicit contact pair → five nonnegative coefficients `[sliding1,sliding2,torsional,rolling1,rolling2]` |
+| `ctrl_bias` | Additive full vector, length `nu`, in each actuator's input units |
+| `sensor_noise_std` | Named sensor → nonnegative Gaussian observation standard deviation, in that sensor's units |
+| `wrench_force_noise_std` | Gaussian observation noise per world force axis, in N; default 0 |
+| `metadata` | Caller-owned string tags such as `trial_id`, `code_commit`, `param_version`; at most 16 KiB |
+
+For example, a slide-joint position offset of 0.0005 means 0.5 mm; a hinge offset of 0.01745 is approximately 1°. Free/ball-joint offsets are not sampled by this configuration API. For those models, compute a full initial `qpos` in the caller, apply it with `mujoco_set_state`, then capture a snapshot; restore that snapshot between paired runs. `set_state` is not a full integration-state restore.
+
+MuJoCo combines dynamic geom friction according to geom priorities; with equal priority it uses the component-wise maximum. Explicit `<contact><pair .../></contact>` entries use their own coefficients. Set both relevant geoms or configure a named pair as appropriate; changing just one geom may not change the effective contact friction. See the [MuJoCo contact-parameter rules](https://mujoco.readthedocs.io/en/stable/modeling.html#contact-parameters). This API does not override solver settings or the model's global contact-override flag.
+
+Control bias is added **once** to caller commands, including partial named updates. Returned `ctrl` is the value sent to MuJoCo before its actuator clamping; `commanded_ctrl` (present when bias is nonzero) is the pre-bias command. Controls persist until changed.
+
+Observation noise does not perturb physical state, `sensordata`, or force-guard decisions. `sensors` contains noisy observations; request `include=["sensors", "sensors_raw"]` to compare them. Draws are deterministic for a given seed, physics-step count, explicit state-edit revision, and channel; repeatedly reading the same state does not draw new noise. Same seed and same command/stepping schedule produce the same observations in the tested environment. Use closed-viewer stepping for experiments; interactive perturbations and wall-clock playback are not reproducible.
+
+## Force, torque and stopping
+
+`mujoco_get_wrench(session_id, body_name)` measures external rigid-geom contacts on the requested non-world body and all descendants. Internal contacts within that subtree are excluded; flex contacts are explicitly unsupported. Unlike the 20-contact display summary, it considers every contact.
+
+- `force_xyz_N`: raw signed resultant force in world axes, N.
+- `torque_xyz_Nm`: raw resultant torque about the requested body's origin, in world axes, N·m; includes contact moments and moment arms.
+- `force_N`: sum of the magnitudes of individual external contact forces. Opposed jamming contacts do **not** cancel this scalar. It is not the norm of `force_xyz_N`.
+- `observed_force_xyz_N`: resultant plus configured observation noise; only on `get_wrench`.
+- `n_contacts`: number of matching contact entries, including entries with zero force.
+
+The engine supplies a contact-local 6D wrench via [mj_contactForce](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-contactforce); this server transforms it into world axes and sums it. This is **contact-only**, not a general wrist F/T reading including joint reactions or all externally applied forces. For modeled force/torque sensors, define them in MJCF and read `sensors`/`sensors_raw`.
+
+`mujoco_step_guarded` checks the raw scalar contact load before stepping and at every physics-step boundary. It retains the maximum force used in integration or recomputed at the new pose, independently of trace sampling. It returns:
+
+```text
+guard: {
+  force_N, force_xyz_N, torque_xyz_Nm, n_contacts,
+  peak_force_N, executed_steps, tripped
+}
+```
+
+The first load strictly greater than `force_limit` stops further integration. If already overloaded, `executed_steps` is zero. `steps_taken` is the session total, while `executed_steps` belongs to this call. `guard_triggered=true` latches the stop: ordinary stepping, guarded stepping and real-time play all reject subsequent motion. Reset/reconfiguration clears it; restoring a pre-stop snapshot clears it; restoring a stopped snapshot preserves it. Changing `ctrl` or calling `set_state` does not clear the latch.
+
+The force limit is **per guarded call**, not a permanent session-wide monitor. Ordinary `mujoco_step` and playback do not introduce a force limit themselves. External force-sensitive controllers must consistently use guarded stepping and implement their retry limits/SAFE_STOP policy. On a trip or runtime error, stop the trial and record the result; do not automatically reset and continue the same control loop. MuJoCo may advance one timestep before an overload is detected, so this detects violations rather than guaranteeing zero overshoot. It freezes simulation; it is not a physical-robot emergency stop, real-time guarantee, or safety certification.
+
+## Traces, snapshots and provenance
+
+Set `record_every=N` on guarded stepping to capture an in-response trajectory. Zero disables recording. The server checks the worst-case frame count before advancing and caps each call at 2,000 frames and 10,000 physics steps. Increase the interval or split long runs into bounded calls; no background log grows in server memory.
+
+The initial state, every Nth step, terminal state and trip state are included (without duplicate frames). Each frame contains simulation time, total step count, `qpos`, `qvel`, controls, noisy/raw sensors, world body poses, raw contact wrench and cumulative per-call `peak_force_N`. State views are rounded to 9 decimals; wrench measurements are unrounded. The response includes `trace_hash`, `provenance`, and final state/guard results. A trace is suitable for visual replay and plots, not exact physics restoration. A browser renderer still needs the model's geometry/assets from the consuming project.
+
+For continuation, capture `mujoco_get_snapshot` while paused. It serializes the unrounded `mjSTATE_INTEGRATION` vector, including actuator activation, warm-start inputs, controls, applied forces, mocap, and engine-managed integration state, plus step/noise counters and force/error status. Restore only into an identically compiled model, experiment configuration (including metadata), and MuJoCo version. Load the model and reapply the exact configuration before restoring into a new session. Snapshots do not bundle MJCF/assets, configuration, viewer state, or the external controller's state; retain those separately. MuJoCo explains why full state and warm-start inputs matter in its [reproducibility documentation](https://mujoco.readthedocs.io/en/stable/computation/index.html#reproducibility). Cross-version/platform bitwise portability is not promised.
+
+`mujoco_get_provenance` returns `source_type="sim"`, the model source, SHA-256 of the compiled MJB model (not just the top-level XML text), engine/server versions, server Python source hash, configuration and configuration hash. Friction changes alter the model hash. The consuming project's strategy commit and parameter version are not inferred: supply them as metadata and retain them with your incident. Hashes identify content; they are not signed attestations or an append-only audit trail.
+
+The caller owns durable storage. Save returned traces/snapshots and command decisions in its own schema, attach `trial_id`, outcome, retries, and parameter version there, and retain model/assets plus the lockfile. Aggregate force peaks across calls in the caller. Server sessions disappear when closed or when the process exits.
+
+## Requirement boundary and verification
+
+| External project needs | This MCP supplies | Consuming project still owns |
+|---|---|---|
+| Headless control strategies | Model sessions, actuator commands, deterministic stepping | Connector model, FSM, fixed/spiral/adaptive algorithms |
+| Force/retry stops | Per-step raw force detection and latched simulation stop | Threshold justification, retry budget, stop policy |
+| Condition grid and paired trials | Seeded starts/noise, friction, bias, snapshots | Grid, seed registry, hold-out split and batch orchestration |
+| Failure classification and replay | Force/torque, sensors, body poses, sampled trajectories | Classifier, incident schema/storage, browser geometry/replay |
+| Evidence and learn loop | Model/config/code hashes and `sim` source label | Code commit, approval/audit, statistics and claims |
+| Physical validation | No hardware control or rig measurements | Rig adapter, calibration, physical safeguards and experiments |
+
+Run `make test` to exercise all tools, stdio/HTTP, stop latching, raw force signs, opposing/many contacts, atomic configuration, seed/noise/bias, and snapshot replay including contact warm starts and activation/mocap state. The integration suite also performs 100 headless box-drop trials over MCP. This verifies generic infrastructure only: it does not satisfy KaizenHand's 100-trial connector/contact-validation gate or demonstrate that a recovery strategy works. Those tests must run with the other project's model and controller.
+
+Use `make test-viewer` for the opt-in native-window check on a logged-in desktop. Do not expose this unauthenticated development server publicly; keep it loopback-only or add authentication and network controls outside this process. Model paths/XML must come from trusted callers.

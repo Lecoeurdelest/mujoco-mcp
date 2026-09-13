@@ -1,0 +1,27 @@
+"""Connect to the running server and inspect sessions without changing them."""
+
+import argparse
+import asyncio
+import json
+
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+
+async def main(url: str) -> None:
+    async with streamable_http_client(url) as (read, write, _):
+        async with ClientSession(read, write) as client:
+            info = await client.initialize()
+            print("Connected:", info.serverInfo.name)
+            tools = (await client.list_tools()).tools
+            print("Tools:", ", ".join(tool.name for tool in tools))
+            result = await client.call_tool("mujoco_list_sessions", {})
+            if result.isError:
+                raise RuntimeError(result.content[0].text)
+            print(json.dumps(json.loads(result.content[0].text), indent=2))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="http://127.0.0.1:8000/mcp")
+    asyncio.run(main(parser.parse_args().url))
