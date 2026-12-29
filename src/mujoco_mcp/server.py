@@ -21,6 +21,7 @@ from . import render as R
 from .calls import Server, clean_text, is_busy
 from .cancellation import check_cancelled
 from .contact import ContactLoad, guarded_step
+from .folders import typed_path
 from .framing import FreeCamera
 from .rollout import MAX_CANDIDATES, MAX_TOTAL_STEPS, rollout
 from .sessions import SessionRegistry, SimSession, check_session_id, session_limit
@@ -95,12 +96,12 @@ def _samples() -> list[str]:
 
 
 def _model_paths(file_path: str) -> list[Path]:
-    given = Path(file_path).expanduser().absolute()
+    given = typed_path(file_path).absolute()
     path = given.resolve()
     paths = [path] if Path(os.path.normpath(given)) == path else [given, path]
     roots = os.environ.get("MUJOCO_MCP_MODEL_ROOTS")
     if roots:
-        allowed = [Path(r).expanduser().resolve() for r in roots.split(os.pathsep) if r]
+        allowed = [typed_path(r).resolve() for r in roots.split(os.pathsep) if r]
         paths = [p for p in paths if any((p.parent.resolve() / p.name).is_relative_to(root) for root in allowed)]
         if path not in paths:
             raise ValueError(

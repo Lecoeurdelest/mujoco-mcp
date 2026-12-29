@@ -37,7 +37,7 @@ mujoco_step({"session_id":"main","nsteps":100,"ctrl":[0.2]})
 mujoco_get_state({"session_id":"main"})
 ```
 
-Use the MCP play/pause tools for playback. State responses include `viewer_open`, `running`, and `runtime_error`. The window and the tools share one state: a control slider, a dragged body, an equality constraint or a physics option that you change in the window changes the session at once. Closing the window pauses the session but keeps its state available; `mujoco_open_viewer` reopens it. One window per server is supported; close that viewer before opening another session. Reset pauses playback and clears runtime errors. Sessions are in memory and end when the server stops.
+Use the MCP play/pause tools for playback. State responses include `viewer_open`, `running`, and `runtime_error`. The window and the tools share one state: a control slider, a dragged body, an equality constraint or a physics option that you change in the window changes the session at once. Files that the window saves, such as screenshots, go to the folder the server was started in, or to the temporary folder if that one is read-only. Closing the window pauses the session but keeps its state available; `mujoco_open_viewer` reopens it. One window per server is supported; close that viewer before opening another session. Reset pauses playback and clears runtime errors. Sessions are in memory and end when the server stops.
 
 Verify the connection without changing the model:
 
