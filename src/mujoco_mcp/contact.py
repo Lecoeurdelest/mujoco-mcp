@@ -5,10 +5,12 @@ import numpy as np
 
 from .cancellation import check_cancelled
 from .names import Names
-from .stepping import STEPPED, Failure, attempt, awake_view, can_sleep, capture, refresh, sleeping, warning_counts
-
+from .stepping import (
+    STEPPED, Failure, NotMeasurable, attempt, awake_view, can_sleep, capture, refresh, sleeping, warning_counts,
+)
 
 NOTHING = np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3))
+CORRECTED_STAGE_ROTATION = mujoco.mj_version() >= 4_000_000
 
 
 def flex_bodies(model, flex: int) -> np.ndarray:
@@ -85,7 +87,10 @@ class ContactLoad:
         soft = geoms < 0
         sides = np.where(soft, self._soft_inside[contacts.flex.reshape(-1, 2)], self._inside[geoms])
         if np.any(soft.any(axis=1) & sides.any(axis=1)):
-            raise ValueError("contact forces are measured between rigid geoms only, and a flex touches this body")
+            raise NotMeasurable(
+                "Contact forces are measured between rigid geoms only, and a flex touches this body "
+                f"at t={data.time:.6g} s."
+            )
         selected = sides[:, 0] != sides[:, 1]
         if at_rest is not None:
             selected &= at_rest[geoms].all(axis=1) == resting
@@ -101,10 +106,24 @@ class ContactLoad:
         return np.linalg.norm(local[:, :3], axis=1), forces, torques
 
 
+def _rotations(model) -> np.ndarray:
+    kind, first = model.jnt_type, model.jnt_dofadr
+    free, ball = int(mujoco.mjtJoint.mjJNT_FREE), int(mujoco.mjtJoint.mjJNT_BALL)
+    return np.concatenate([first[kind == free] + 3, first[kind == ball]])[:, None] + np.arange(3)
+
+
+def _rotation_rate(turned: np.ndarray, velocity: np.ndarray) -> np.ndarray:
+    angle = np.maximum(np.linalg.norm(turned, axis=1, keepdims=True), 1e-4)
+    bend = np.cross(turned, velocity)
+    share = (1 - angle / 2 / np.tan(angle / 2)) / angle**2
+    return velocity + bend / 2 + share * np.cross(turned, bend)
+
+
 class RungeKuttaStages:
     def __init__(self, model):
         self._model = model
         self._stage = mujoco.MjData(model)
+        self._turning = _rotations(model) if CORRECTED_STAGE_ROTATION else np.empty((0, 3), dtype=int)
         self._fractions = (0.5, 0.5, 1.0) if can_sleep(model) else (0.5, 0.5)
 
     def peak(self, data, load: ContactLoad) -> float:
@@ -125,6 +144,10 @@ class RungeKuttaStages:
             mujoco.mj_forward(model, stage)
             peak = max(peak, load.measure(stage)["force_N"])
             velocity, acceleration, activation = stage.qvel.copy(), stage.qacc.copy(), stage.act_dot.copy()
+            if self._turning.size:
+                turned = np.zeros(model.nv)
+                mujoco.mj_differentiatePos(model, turned, 1.0, data.qpos, position)
+                velocity[self._turning] = _rotation_rate(turned[self._turning], velocity[self._turning])
         return peak
 
 

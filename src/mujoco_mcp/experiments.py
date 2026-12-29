@@ -4,8 +4,10 @@ No task FSM, success criterion, incident store, approval logic or statistics
 belongs here. Callers own those policies and persist returned JSON themselves.
 """
 
+import functools
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import mujoco
@@ -17,11 +19,14 @@ from . import __version__
 from .cancellation import check_cancelled
 from .friction import friction_notes
 from .stepping import (
-    FROZEN_WHILE_ASLEEP, STATE_SPEC, SimState, SleepState, advice, attempt, can_sleep, capture, refresh,
+    FLEX_CONTACT, FROZEN_WHILE_ASLEEP, STATE_SPEC, SimState, SleepState, advice, attempt, can_sleep, capture, refresh,
 )
 
 SNAPSHOT_SCHEMA = 2
 METADATA_BYTES = 16384
+MODEL_HASH_FORMAT = "SHA-256 of the compiled model without asset paths"
+UNIT_NORM_TOLERANCE = 1e-3
+UNHASHED = re.compile(r"_.*|signature|n?paths|nbuffer|\w+_pathadr|tex_contenttypeadr")
 
 
 class ExperimentConfig(BaseModel):
@@ -71,6 +76,7 @@ class Snapshot(BaseModel):
     state_spec: int
     state: list[float]
     sleep: SavedSleep | None = None
+    flex_contact: dict[str, list[float]] | None = None
     tree_asleep: SkipJsonSchema[list[int] | None] = None
     steps_taken: int = Field(ge=0)
     state_revision: int = Field(ge=0)
@@ -106,10 +112,34 @@ def _config_hashes(config: ExperimentConfig | None) -> set[str]:
     return hashes | {digest({})} if exact == canonical(ExperimentConfig()) else hashes
 
 
-def model_hash(model) -> str:
+def _binary_hash(model) -> str:
     binary = np.zeros(mujoco.mj_sizeModel(model), dtype=np.uint8)
     mujoco.mj_saveModel(model, buffer=binary)
     return hashlib.sha256(binary.tobytes()).hexdigest()
+
+
+@functools.cache
+def _hashed_fields(kind: type) -> list[str]:
+    return [name for name, member in sorted(vars(kind).items()) if not (callable(member) or UNHASHED.fullmatch(name))]
+
+
+def _add_fields(content, struct) -> None:
+    for name in _hashed_fields(type(struct)):
+        value = getattr(struct, name)
+        content.update(name.encode())
+        if isinstance(value, np.ndarray):
+            content.update(f"{value.dtype.str}{value.shape}".encode())
+            content.update(value.tobytes())
+        elif isinstance(value, bytes | int | float):
+            content.update(repr(value).encode())
+        else:
+            _add_fields(content, value)
+
+
+def model_hash(model) -> str:
+    content = hashlib.sha256()
+    _add_fields(content, model)
+    return content.hexdigest()
 
 
 def _code_hash() -> str:
@@ -126,7 +156,7 @@ SERVER_CODE_HASH = _code_hash()
 def provenance(session) -> dict:
     return {
         "source_type": "sim", "model_source": session.source,
-        "model_hash": model_hash(session.model), "model_hash_format": "MuJoCo MJB SHA-256",
+        "model_hash": model_hash(session.model), "model_hash_format": MODEL_HASH_FORMAT,
         "mujoco_version": mujoco.__version__, "server_version": __version__,
         "server_code_hash": SERVER_CODE_HASH,
         "experiment_hash": digest(session.experiment), "experiment": session.experiment,
@@ -174,7 +204,7 @@ def configure(session, config: ExperimentConfig) -> list[str]:
         low, high = m.jnt_range[idx]
         if m.jnt_limited[idx] and not low <= value <= high:
             raise ValueError(
-                f"Sampled initial position {value:.6g} for '{name}' exceeds its joint limits [{low:.6g}, {high:.6g}]"
+                f"Sampled initial position {value} for '{name}' exceeds its joint limits [{low}, {high}]"
             )
         candidate.qpos[m.jnt_qposadr[idx]] = value
     for name in config.mocap_positions.keys() | config.mocap_quaternions.keys():
@@ -185,8 +215,9 @@ def configure(session, config: ExperimentConfig) -> list[str]:
             candidate.mocap_pos[mid] = _vector(config.mocap_positions[name], 3, f"mocap position for '{name}'")
         if name in config.mocap_quaternions:
             quat = _vector(config.mocap_quaternions[name], 4, f"mocap quaternion for '{name}'")
-            if not np.isclose(np.linalg.norm(quat), 1, atol=1e-6, rtol=0):
-                raise ValueError(f"mocap quaternion for '{name}' must be unit norm (w,x,y,z)")
+            norm = float(np.linalg.norm(quat))
+            if not abs(norm - 1) <= UNIT_NORM_TOLERANCE:
+                raise ValueError(f"mocap quaternion for '{name}' has norm {norm:.6g}; it must be 1 (w,x,y,z)")
             candidate.mocap_quat[mid] = quat
     for name, sigma in config.sensor_noise_std.items():
         names.index("sensor", name)
@@ -223,8 +254,10 @@ def observation_noise(session, channel: str, size: int, sigma: float):
 
 
 def _checksum(saved: Snapshot) -> str:
-    absent = "sleep" if "tree_asleep" in saved.model_fields_set else "tree_asleep"
-    return digest(_without_negative_zero(saved.model_dump(exclude={"checksum", absent})))
+    absent = {"sleep" if "tree_asleep" in saved.model_fields_set else "tree_asleep"}
+    if saved.flex_contact is None:
+        absent.add("flex_contact")
+    return digest(_without_negative_zero(saved.model_dump(exclude={"checksum", *absent})))
 
 
 def snapshot(session) -> dict:
@@ -232,7 +265,7 @@ def snapshot(session) -> dict:
         raise ValueError("Pause before taking a snapshot")
     state = capture(session.model, session.data)
     frozen = state.sleep.frozen if state.sleep else {}
-    if not all(np.isfinite(values).all() for values in (state.vector, *frozen.values())):
+    if not all(np.isfinite(values).all() for values in (state.vector, *frozen.values(), *state.flex_contact.values())):
         raise ValueError("The session state is not finite, so it cannot be saved; call mujoco_reset first")
     saved = Snapshot(
         schema_version=SNAPSHOT_SCHEMA, mujoco_version=mujoco.__version__, model_hash=model_hash(session.model),
@@ -240,11 +273,19 @@ def snapshot(session) -> dict:
         sleep=state.sleep and SavedSleep(
             tree_asleep=state.sleep.tree_asleep.tolist(), **{name: values.tolist() for name, values in frozen.items()},
         ),
+        flex_contact={name: values.tolist() for name, values in state.flex_contact.items()} or None,
         steps_taken=session.steps_taken, state_revision=session.state_revision,
         guard_triggered=session.guard_triggered, runtime_error=session.runtime_error,
     )
     saved.checksum = _checksum(saved)
-    return saved.model_dump(exclude={"tree_asleep"})
+    return saved.model_dump(exclude={"tree_asleep"} if saved.flex_contact else {"tree_asleep", "flex_contact"})
+
+
+def _saved_fields(data, block: str, saved: dict[str, list[float]], known: tuple[str, ...]) -> dict[str, np.ndarray]:
+    unknown = [name for name in saved if name not in known]
+    if unknown:
+        raise ValueError(f"Snapshot field {block}.{unknown[0]} is unknown")
+    return {name: _vector(values, getattr(data, name).size, f"snapshot {name}") for name, values in saved.items()}
 
 
 def _saved_state(session, saved: Snapshot) -> SimState:
@@ -265,26 +306,23 @@ def _saved_state(session, saved: Snapshot) -> SimState:
             "Snapshot experiment configuration does not match this session. Apply the config it was taken with, "
             "metadata included, using mujoco_configure_experiment, then restore."
         )
-    if saved.model_hash != model_hash(session.model):
+    if saved.model_hash != model_hash(session.model) and saved.model_hash != _binary_hash(session.model):
         raise ValueError(
             "Snapshot model does not match this session: the compiled model differs. "
             "Load the model (and assets) it was taken with, then restore."
         )
     model = session.model
     vector = _vector(saved.state, mujoco.mj_stateSize(model, STATE_SPEC), "snapshot state")
+    flex_contact = _saved_fields(session.data, "flex_contact", saved.flex_contact or {}, FLEX_CONTACT)
     sleep = saved.sleep or saved.tree_asleep and SavedSleep(tree_asleep=saved.tree_asleep)
     if not sleep or not can_sleep(model):
-        return SimState(vector)
+        return SimState(vector, flex_contact=flex_contact)
     asleep = np.asarray(sleep.tree_asleep, dtype=np.int32)
     resting = np.flatnonzero(asleep >= 0)
     if asleep.shape != (model.ntree,) or not np.array_equal(np.sort(asleep[resting]), resting):
         raise ValueError("Snapshot tree_asleep does not fit this model")
-    frozen = {}
-    for name, values in sleep.model_extra.items():
-        if name not in FROZEN_WHILE_ASLEEP:
-            raise ValueError(f"Snapshot field sleep.{name} is unknown")
-        frozen[name] = _vector(values, getattr(session.data, name).size, f"snapshot {name}")
-    return SimState(vector, SleepState(asleep, frozen))
+    frozen = _saved_fields(session.data, "sleep", sleep.model_extra, FROZEN_WHILE_ASLEEP)
+    return SimState(vector, SleepState(asleep, frozen), flex_contact)
 
 
 def restore_snapshot(session, saved: Snapshot) -> None:
