@@ -202,6 +202,15 @@ def _require_step_ready(session) -> None:
         raise ValueError(session.runtime_error)
 
 
+def _require_forward_time(session) -> None:
+    timestep = float(session.model.opt.timestep)
+    if not timestep > 0:
+        raise ValueError(
+            f"Playback needs a timestep above 0, not {timestep:g}. Set it in the viewer window under Physics, "
+            "or load a corrected model."
+        )
+
+
 def _remedy(session, reason: str) -> str:
     hint = advice(session.model, reason)
     return "" if hint in reason else f" {hint}"
@@ -576,6 +585,7 @@ def mujoco_set_running(session_id: str, running: bool, ctrl: CtrlArg = None) -> 
             raise ValueError("Open a viewer first with mujoco_open_viewer.")
         if running:
             _require_step_ready(session)
+            _require_forward_time(session)
         if ctrl is not None:
             _apply_ctrl(session, ctrl)
             _evaluate(session, "This state")
