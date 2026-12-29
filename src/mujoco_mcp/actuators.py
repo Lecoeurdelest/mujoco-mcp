@@ -57,6 +57,9 @@ def _member(enum, name: str) -> int:
     return int(getattr(enum, name, -1))
 
 
+WITHOUT_GEAR = tuple(_member(mujoco.mjtTrn, name) for name in ("mjTRN_BODY", "mjTRN_SO3"))
+
+
 def _kind(model, i: int) -> str:
     gain, bias = int(model.actuator_gaintype[i]), int(model.actuator_biastype[i])
     dynamics, transmission = int(model.actuator_dyntype[i]), int(model.actuator_trntype[i])
@@ -123,9 +126,9 @@ def _dynamics(model, i: int, kind: str) -> dict:
     elif name == "muscle":
         out["timeconst"] = finite(model.actuator_dynprm[i][:2])
     if model.actuator_actlimited[i]:
-        out["actrange"] = rounded(model.actuator_actrange[i], 6)
+        out["actrange"] = finite(model.actuator_actrange[i])
     if model.actuator_delay[i]:
-        out["delay"] = finite(model.actuator_delay[i])
+        out["delay"] = finite(min(model.actuator_delay[i], model.actuator_history[i][0] * model.opt.timestep))
     return out
 
 
@@ -177,7 +180,10 @@ def _target(model, names: Names, i: int) -> dict:
         in_parent = kind == T.mjTRN_JOINTINPARENT and _turns_freely(model, i)
         return {**target, "gear_frame": "parent"} if in_parent else target
     if kind == T.mjTRN_TENDON:
-        return {"target_type": "tendon", "target": names.name("tendon", first)}
+        target = {"target_type": "tendon", "target": names.name("tendon", first)}
+        if not model.tendon_actfrclimited[first]:
+            return target
+        return {**target, "tendon_actuatorfrcrange": finite(model.tendon_actfrcrange[first])}
     if kind == T.mjTRN_BODY:
         return {"target_type": "body", "target": names.name("body", first)}
     if kind == T.mjTRN_SITE:
@@ -199,7 +205,7 @@ def describe(model, names: Names, controls: Controls) -> list[dict]:
     out = []
     for i, (name, (start, size)) in enumerate(zip(controls.actuators, controls.spans)):
         ranges = [
-            rounded(model.actuator_ctrlrange[k], 6) if model.actuator_ctrllimited[k] else None
+            finite(model.actuator_ctrlrange[k]) if model.actuator_ctrllimited[k] else None
             for k in range(start, start + size)
         ]
         kind = _kind(model, i)
@@ -216,8 +222,10 @@ def describe(model, names: Names, controls: Controls) -> list[dict]:
             item["ctrl_inputs"] = [
                 {"name": controls.names[start + k], **meanings[k], "ctrlrange": ranges[k]} for k in range(size)
             ]
-        item.update(gear=_gear(model, i), **_gains(model, i, kind, inputs), **_dynamics(model, i, kind))
+        if int(model.actuator_trntype[i]) not in WITHOUT_GEAR:
+            item["gear"] = _gear(model, i)
+        item.update(**_gains(model, i, kind, inputs), **_dynamics(model, i, kind))
         if model.actuator_forcelimited[i]:
-            item["forcerange"] = rounded(model.actuator_forcerange[i], 6)
+            item["forcerange"] = finite(model.actuator_forcerange[i])
         out.append(item)
     return out

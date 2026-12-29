@@ -3,7 +3,7 @@ import numpy as np
 
 from .actuators import describe
 from .experiments import observation_noise
-from .rounding import rounded
+from .rounding import finite, rounded
 from .stepping import awake_view
 
 STATE_BLOCKS = ("qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies", "contacts")
@@ -156,7 +156,8 @@ def model_info(session) -> dict:
             {
                 "name": name,
                 "type": _enum_label(mujoco.mjtJoint, int(model.jnt_type[i]), "mjJNT_"),
-                "range": rounded(model.jnt_range[i], 6) if model.jnt_limited[i] else None,
+                "range": finite(model.jnt_range[i]) if model.jnt_limited[i] else None,
+                **({"actuatorfrcrange": finite(model.jnt_actfrcrange[i])} if model.jnt_actfrclimited[i] else {}),
                 "qpos_adr": int(model.jnt_qposadr[i]),
                 "dof_adr": int(model.jnt_dofadr[i]),
             }

@@ -63,30 +63,33 @@ def _compare(model, geom: int, kind: str, partners: np.ndarray) -> tuple[np.ndar
     return partners[(used & differs).any(axis=1)], partners[dim == 1]
 
 
-def _listed(labels: list[str]) -> str:
-    more = len(labels) - MAX_PARTNERS
+def _listed(labels: list[str], total: int | None = None) -> str:
+    more = (len(labels) if total is None else total) - MAX_PARTNERS
     return ", ".join(labels[:MAX_PARTNERS]) + (f" and {more} more" if more > 0 else "")
 
 
 def _geom_notes(model, names: Names, name: str, pairs) -> list[str]:
     geom, notes, reachable = names.index("geom", name), [], False
-    overruled, frictionless, remedies = [], [], []
+    overruled, frictionless, remedies, found = [], [], [], np.zeros(2, dtype=int)
     for kind, partners in (("geom", _geom_partners(model, geom)), ("flex", _flex_partners(model, geom))):
         reachable |= partners.size > 0
         larger, smooth = _compare(model, geom, kind, partners)
         friction, prefix = getattr(model, f"{kind}_friction"), "flex " if kind == "flex" else ""
-        overruled += [f"{prefix}'{names.name(kind, i)}' {np.round(friction[i], 9).tolist()}" for i in larger]
+        found += larger.size, smooth.size
+        overruled += [
+            f"{prefix}'{names.name(kind, i)}' {np.round(friction[i], 9).tolist()}" for i in larger[:MAX_PARTNERS]
+        ]
         if larger.size:
             remedies.append(REMEDIES[kind])
-        frictionless += [f"{prefix}'{names.name(kind, i)}'" for i in smooth]
+        frictionless += [f"{prefix}'{names.name(kind, i)}'" for i in smooth[:MAX_PARTNERS]]
     if overruled:
         notes.append(
-            f"geom_friction of '{name}' alone does not decide its contacts with {_listed(overruled)}: a contact uses "
-            f"the side with the higher priority, or else {_mixing(model)[0]}. {' '.join(remedies)}"
+            f"geom_friction of '{name}' alone does not decide its contacts with {_listed(overruled, found[0])}: "
+            f"a contact uses the side with the higher priority, or else {_mixing(model)[0]}. {' '.join(remedies)}"
         )
     if frictionless:
         notes.append(
-            f"geom_friction of '{name}' has no effect on its contacts with {_listed(frictionless)}: "
+            f"geom_friction of '{name}' has no effect on its contacts with {_listed(frictionless, found[1])}: "
             "they are frictionless (condim 1)."
         )
     involved = np.flatnonzero((model.pair_geom1 == geom) | (model.pair_geom2 == geom))
