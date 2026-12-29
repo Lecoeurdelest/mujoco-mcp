@@ -377,6 +377,8 @@ def mujoco_reset(
             elif not 0 <= keyframe < model.nkey:
                 raise ValueError(f"Keyframe index {keyframe} out of range; model has {model.nkey} keyframe(s).")
             mujoco.mj_resetDataKeyframe(model, data, keyframe)
+            data.time = 0.0
+            set_time(model, data, float(model.key_time[keyframe]))
             data.ctrl[:] += session.ctrl_bias
             _evaluate(session, "This keyframe")
         elif session.experiment_start is not None:
