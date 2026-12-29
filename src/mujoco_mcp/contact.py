@@ -5,7 +5,7 @@ import numpy as np
 
 from .cancellation import check_cancelled
 from .names import Names
-from .stepping import Failure, attempt, awake_view, can_sleep, capture, refresh, sleeping, warning_counts
+from .stepping import STEPPED, Failure, attempt, awake_view, can_sleep, capture, refresh, sleeping, warning_counts
 
 
 NOTHING = np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3))
@@ -18,6 +18,17 @@ def flex_bodies(model, flex: int) -> np.ndarray:
         parts.append(getattr(model, f"flex_{kind}bodyid")[first : first + count])
     bodies = np.concatenate(parts)
     return bodies[bodies >= 0]
+
+
+def activation_trees(model) -> np.ndarray:
+    trees = np.full(model.na, -1)
+    on_joint = (int(mujoco.mjtTrn.mjTRN_JOINT), int(mujoco.mjtTrn.mjTRN_JOINTINPARENT))
+    for index in np.flatnonzero(model.actuator_actnum > 0):
+        if int(model.actuator_trntype[index]) in on_joint:
+            first = model.actuator_actadr[index]
+            joint = model.actuator_trnid[index, 0]
+            trees[first : first + model.actuator_actnum[index]] = model.dof_treeid[model.jnt_dofadr[joint]]
+    return trees
 
 
 class ContactLoad:
@@ -39,6 +50,8 @@ class ContactLoad:
             self._geom_tree = model.body_treeid[model.geom_bodyid]
             widths = np.diff(np.concatenate([model.jnt_qposadr, [model.nq]]))
             self._qpos_tree = np.repeat(model.dof_treeid[model.jnt_dofadr], widths)
+            self._act_tree = activation_trees(model)
+            self._reusable = not model.nplugin and not np.any(model.actuator_delay > 0)
         self._view = self._resting_key = self._resting = None
 
     def measure(self, data) -> dict:
@@ -47,9 +60,9 @@ class ContactLoad:
         else:
             asleep = np.append(data.tree_asleep >= 0, True)
             at_rest = asleep[self._geom_tree]
-            placed = data.qpos[asleep[self._qpos_tree]], data.mocap_pos, data.mocap_quat
-            key = b"".join(values.tobytes() for values in (asleep, *placed))
-            if key != self._resting_key:
+            loads = data.act[asleep[self._act_tree]], data.mocap_pos, data.mocap_quat
+            key = b"".join(values.tobytes() for values in (asleep, data.qpos[asleep[self._qpos_tree]], *loads))
+            if key != self._resting_key or not self._reusable:
                 self._view = awake_view(self._model, data, self._view)
                 self._resting = self._external(self._view, at_rest, True)
                 self._resting_key = key
@@ -92,20 +105,23 @@ class RungeKuttaStages:
     def __init__(self, model):
         self._model = model
         self._stage = mujoco.MjData(model)
+        self._fractions = (0.5, 0.5, 1.0) if can_sleep(model) else (0.5, 0.5)
 
     def peak(self, data, load: ContactLoad) -> float:
         model, stage = self._model, self._stage
-        half = 0.5 * model.opt.timestep
         mujoco.mj_copyData(stage, model, data)
-        velocity, acceleration, activation = data.qvel.copy(), data.qacc.copy(), data.act_dot.copy()
+        if sleeping(model, stage):
+            mujoco.mj_forward(model, stage)
+        velocity, acceleration, activation = stage.qvel.copy(), stage.qacc.copy(), stage.act_dot.copy()
         peak = 0.0
-        for _ in range(2):
+        for fraction in self._fractions:
+            span = fraction * model.opt.timestep
             position = data.qpos.copy()
-            mujoco.mj_integratePos(model, position, velocity, half)
+            mujoco.mj_integratePos(model, position, velocity, span)
             stage.qpos[:] = position
-            stage.qvel[:] = data.qvel + half * acceleration
-            stage.act[:] = data.act + half * activation
-            stage.time = data.time + half
+            stage.qvel[:] = data.qvel + span * acceleration
+            stage.act[:] = data.act + span * activation
+            stage.time = data.time + span
             mujoco.mj_forward(model, stage)
             peak = max(peak, load.measure(stage)["force_N"])
             velocity, acceleration, activation = stage.qvel.copy(), stage.qacc.copy(), stage.act_dot.copy()
@@ -124,31 +140,38 @@ def guarded_step(model, data, nsteps: int, load: ContactLoad, force_limit: float
     warnings = warning_counts(data)
     wrench = load.measure(data)
     peak = wrench["force_N"]
-    executed = 0
-    failure = None
+    during, executed = 0.0, 0
+    earlier = failure = None
 
     def step():
-        nonlocal wrench, peak
+        nonlocal during
         during = stages.peak(data, load) if stages else 0.0
         mujoco.mj_step(model, data)
+
+    def evaluate():
+        nonlocal wrench, peak
         # mj_step contains the force used in that integration step; refresh
         # recomputes force at the new pose. Check both, preserving transient peaks.
-        during = max(during, load.measure(data)["force_N"])
+        acting = load.measure(data)["force_N"]
         refresh(model, data)
         wrench = load.measure(data)
-        peak = max(peak, during, wrench["force_N"])
+        peak = max(peak, during, acting, wrench["force_N"])
 
     if on_sample:
         on_sample(wrench, peak, executed)
     while executed < nsteps and peak <= force_limit:
         check_cancelled()
         before = capture(model, data)
-        reason = attempt(step, data, warnings)
+        time = float(before.vector[0])
+        reason = attempt(step, data, warnings, STEPPED)
         if reason:
-            time = float(before.vector[0]) + model.opt.timestep
-            failure = Failure(reason, executed + 1, time, executed, before)
+            failure = Failure(reason, executed, time, max(executed - 1, 0), earlier)
             break
-        executed += 1
+        reason = attempt(evaluate, data, warnings)
+        if reason:
+            failure = Failure(reason, executed + 1, time + model.opt.timestep, executed, before)
+            break
+        executed, earlier = executed + 1, before
         if on_sample and (executed % record_every == 0 or executed == nsteps or peak > force_limit):
             on_sample(wrench, peak, executed)
     return {**wrench, "peak_force_N": peak, "executed_steps": executed, "tripped": peak > force_limit}, failure

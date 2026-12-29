@@ -11,11 +11,14 @@ from pathlib import Path
 import mujoco
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic.json_schema import SkipJsonSchema
 
 from . import __version__
 from .cancellation import check_cancelled
 from .friction import friction_notes
-from .stepping import STATE_SPEC, SimState, SleepState, advice, attempt, can_sleep, capture, refresh
+from .stepping import (
+    FROZEN_WHILE_ASLEEP, STATE_SPEC, SimState, SleepState, advice, attempt, can_sleep, capture, refresh,
+)
 
 SNAPSHOT_SCHEMA = 2
 METADATA_BYTES = 16384
@@ -54,10 +57,9 @@ class ExperimentConfig(BaseModel):
 
 
 class SavedSleep(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+    __pydantic_extra__: dict[str, list[float]]
     tree_asleep: list[int]
-    qacc_smooth: list[float]
-    sensordata: list[float]
 
 
 class Snapshot(BaseModel):
@@ -69,6 +71,7 @@ class Snapshot(BaseModel):
     state_spec: int
     state: list[float]
     sleep: SavedSleep | None = None
+    tree_asleep: SkipJsonSchema[list[int] | None] = None
     steps_taken: int = Field(ge=0)
     state_revision: int = Field(ge=0)
     guard_triggered: bool
@@ -144,6 +147,7 @@ def _noise(identity, sigma: float, size=None):
 def configure(session, config: ExperimentConfig) -> list[str]:
     """Validate first; apply the whole configuration and reset to its seeded start."""
     m, names = session.model, session.names
+    requested, config = config, ExperimentConfig.model_validate(canonical(config))
     if session.running or session.viewer_open:
         raise ValueError("Close the viewer before configuring an experiment; reopen it afterwards")
     size = sum(len(text.encode()) for item in config.metadata.items() for text in item)
@@ -159,10 +163,13 @@ def configure(session, config: ExperimentConfig) -> list[str]:
     for name in sorted(config.joint_offsets.keys() | config.joint_noise_std.keys()):
         idx = names.index("joint", name)
         if int(m.jnt_type[idx]) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
-            raise ValueError("Joint offsets/noise support hinge and slide joints only; use mocap poses or set_state for other joints")
+            raise ValueError(
+                f"Joint offsets/noise support hinge and slide joints only, which '{name}' is not; "
+                "use mocap poses or set_state for other joints"
+            )
         sigma, offset = config.joint_noise_std.get(name, 0), config.joint_offsets.get(name, 0)
-        if not np.isfinite(sigma) or not np.isfinite(offset) or sigma < 0:
-            raise ValueError("Joint offset must be finite and noise std must be finite and nonnegative")
+        if sigma < 0:
+            raise ValueError(f"joint_noise_std for '{name}' must be nonnegative")
         value = candidate.qpos[m.jnt_qposadr[idx]] + offset + _noise([config.seed, "joint", name], sigma)
         low, high = m.jnt_range[idx]
         if m.jnt_limited[idx] and not low <= value <= high:
@@ -175,16 +182,16 @@ def configure(session, config: ExperimentConfig) -> list[str]:
         if mid < 0:
             raise ValueError(f"Body '{name}' is not a mocap body")
         if name in config.mocap_positions:
-            candidate.mocap_pos[mid] = _vector(config.mocap_positions[name], 3, "mocap position")
+            candidate.mocap_pos[mid] = _vector(config.mocap_positions[name], 3, f"mocap position for '{name}'")
         if name in config.mocap_quaternions:
-            quat = _vector(config.mocap_quaternions[name], 4, "mocap quaternion")
+            quat = _vector(config.mocap_quaternions[name], 4, f"mocap quaternion for '{name}'")
             if not np.isclose(np.linalg.norm(quat), 1, atol=1e-6, rtol=0):
-                raise ValueError("mocap quaternion must be unit norm (w,x,y,z)")
+                raise ValueError(f"mocap quaternion for '{name}' must be unit norm (w,x,y,z)")
             candidate.mocap_quat[mid] = quat
     for name, sigma in config.sensor_noise_std.items():
         names.index("sensor", name)
-        if not np.isfinite(sigma) or sigma < 0:
-            raise ValueError("Sensor noise std must be finite and nonnegative")
+        if sigma < 0:
+            raise ValueError(f"sensor_noise_std for '{name}' must be nonnegative")
     bias = np.zeros(m.nu) if config.ctrl_bias is None else _vector(config.ctrl_bias, m.nu, "ctrl_bias")
     candidate.ctrl[:] += bias
     previous = m.geom_friction.copy(), m.pair_friction.copy()
@@ -193,19 +200,20 @@ def configure(session, config: ExperimentConfig) -> list[str]:
         reason = attempt(lambda: refresh(m, candidate), candidate, 0)
         if reason:
             raise ValueError(f"Configured initial state is unstable ({reason}). {advice(m, reason)}")
+        notes = friction_notes(m, names, config.geom_friction, config.pair_friction)
         check_cancelled()
     except BaseException:
         m.geom_friction[:], m.pair_friction[:] = previous
         raise
     mujoco.mj_copyData(session.data, m, candidate)
     session.ctrl_bias = bias
-    session.config = config
+    session.config = requested
     session.experiment = canonical(config)
     session.experiment_start = capture(m, candidate)
     session.steps_taken = session.state_revision = 0
     session.guard_triggered = False
     session.runtime_error = session.engine_warning = None
-    return friction_notes(m, names, config.geom_friction, config.pair_friction)
+    return notes
 
 
 def observation_noise(session, channel: str, size: int, sigma: float):
@@ -215,25 +223,28 @@ def observation_noise(session, channel: str, size: int, sigma: float):
 
 
 def _checksum(saved: Snapshot) -> str:
-    return digest(_without_negative_zero(saved.model_dump(exclude={"checksum"})))
+    absent = "sleep" if "tree_asleep" in saved.model_fields_set else "tree_asleep"
+    return digest(_without_negative_zero(saved.model_dump(exclude={"checksum", absent})))
 
 
 def snapshot(session) -> dict:
     if session.running:
         raise ValueError("Pause before taking a snapshot")
     state = capture(session.model, session.data)
-    sleep = vars(state.sleep) if state.sleep else {}
-    if not all(np.isfinite(values).all() for values in (state.vector, *sleep.values())):
+    frozen = state.sleep.frozen if state.sleep else {}
+    if not all(np.isfinite(values).all() for values in (state.vector, *frozen.values())):
         raise ValueError("The session state is not finite, so it cannot be saved; call mujoco_reset first")
     saved = Snapshot(
         schema_version=SNAPSHOT_SCHEMA, mujoco_version=mujoco.__version__, model_hash=model_hash(session.model),
         experiment_hash=digest(session.experiment), state_spec=STATE_SPEC, state=state.vector.tolist(),
-        sleep=SavedSleep(**{name: values.tolist() for name, values in sleep.items()}) if sleep else None,
+        sleep=state.sleep and SavedSleep(
+            tree_asleep=state.sleep.tree_asleep.tolist(), **{name: values.tolist() for name, values in frozen.items()},
+        ),
         steps_taken=session.steps_taken, state_revision=session.state_revision,
         guard_triggered=session.guard_triggered, runtime_error=session.runtime_error,
     )
     saved.checksum = _checksum(saved)
-    return saved.model_dump()
+    return saved.model_dump(exclude={"tree_asleep"})
 
 
 def _saved_state(session, saved: Snapshot) -> SimState:
@@ -261,16 +272,19 @@ def _saved_state(session, saved: Snapshot) -> SimState:
         )
     model = session.model
     vector = _vector(saved.state, mujoco.mj_stateSize(model, STATE_SPEC), "snapshot state")
-    if saved.sleep is None or not can_sleep(model):
+    sleep = saved.sleep or saved.tree_asleep and SavedSleep(tree_asleep=saved.tree_asleep)
+    if not sleep or not can_sleep(model):
         return SimState(vector)
-    asleep = np.asarray(saved.sleep.tree_asleep, dtype=np.int32)
+    asleep = np.asarray(sleep.tree_asleep, dtype=np.int32)
     resting = np.flatnonzero(asleep >= 0)
     if asleep.shape != (model.ntree,) or not np.array_equal(np.sort(asleep[resting]), resting):
         raise ValueError("Snapshot tree_asleep does not fit this model")
-    return SimState(vector, SleepState(
-        asleep, _vector(saved.sleep.qacc_smooth, model.nv, "snapshot qacc_smooth"),
-        _vector(saved.sleep.sensordata, model.nsensordata, "snapshot sensordata"),
-    ))
+    frozen = {}
+    for name, values in sleep.model_extra.items():
+        if name not in FROZEN_WHILE_ASLEEP:
+            raise ValueError(f"Snapshot field sleep.{name} is unknown")
+        frozen[name] = _vector(values, getattr(session.data, name).size, f"snapshot {name}")
+    return SimState(vector, SleepState(asleep, frozen))
 
 
 def restore_snapshot(session, saved: Snapshot) -> None:
