@@ -340,8 +340,8 @@ def mujoco_model_info(session_id: str) -> dict:
     ctrl of a position or velocity servo (kp, kv) is the setpoint of that length or velocity, of a muscle its
     excitation 0..1, of a damper a factor (force = -kv*velocity*ctrl). input names what ctrl is, ctrl_inputs
     each of several controls. delay: seconds until ctrl acts. disabled: ctrl has no effect.
-    actuatorfrcrange limits a joint's total actuator force after gear, tendon_actuatorfrcrange the sum of a
-    tendon's actuator forces before gear.
+    actuatorfrcrange limits a joint's total actuator force after gear, tendon_actuatorfrcrange that of a tendon
+    before forcerange and gear.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
