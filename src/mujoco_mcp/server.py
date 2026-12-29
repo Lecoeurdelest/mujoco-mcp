@@ -27,7 +27,7 @@ from .rollout import MAX_CANDIDATES, MAX_TOTAL_STEPS, rollout
 from .sessions import SessionRegistry, SimSession, check_session_id, session_limit
 from .stepping import (
     ENGINE_ERROR, Failure, NotMeasurable, SimState, advance, advice, attempt, capture, refresh, renew_awake,
-    set_time, state_vector, warning_counts,
+    set_time, state_vector, state_warning, warning_counts,
 )
 from .viewer import ViewerController
 
@@ -194,10 +194,6 @@ def _evaluate(session, subject: str) -> None:
     session.engine_warning = None
 
 
-def _start_warning(model, reason: str | None) -> str | None:
-    return reason and f"The engine warns about this start state ({reason}). {advice(model, reason)}"
-
-
 def _require_paused(session, action: str) -> None:
     if session.running:
         raise ValueError(f"Session is running. Call mujoco_set_running with running=false before {action}.")
@@ -318,7 +314,7 @@ def mujoco_load_model(
         reason = attempt(lambda: refresh(model, session.data), session.data, 0)
         if reason and reason.startswith(ENGINE_ERROR):
             raise ValueError(f"Model start state cannot be simulated ({reason}). {advice(model, reason)}")
-        session.engine_warning = _start_warning(model, reason)
+        session.engine_warning = state_warning(model, reason)
         summary = P.load_summary(session)
         check_cancelled()
         REGISTRY.add(session)
@@ -386,7 +382,7 @@ def mujoco_reset(
         else:
             mujoco.mj_resetData(model, data)
             reason = attempt(lambda: refresh(model, data), data, 0)
-        session.engine_warning = _start_warning(model, reason)
+        session.engine_warning = state_warning(model, reason)
         session.steps_taken = session.state_revision = 0
         session.running = session.guard_triggered = False
         session.run_generation += 1

@@ -227,6 +227,10 @@ def advice(model, reason: str) -> str:
     return "Use a smaller timestep, smaller controls or gains, or a start without deep overlaps."
 
 
+def state_warning(model, reason: str | None) -> str | None:
+    return reason and f"The engine warns about this state ({reason}). {advice(model, reason)}"
+
+
 def locate_failure(model, start: SimState, count: int, poll: Callable[[], None]) -> Failure:
     data = mujoco.MjData(model)
     time, held = float(start.vector[0]), None

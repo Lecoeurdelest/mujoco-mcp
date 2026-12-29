@@ -311,7 +311,8 @@ def _saved_state(session, saved: Snapshot) -> SimState:
     if saved.model_hash != model_hash(session.model) and saved.model_hash != _binary_hash(session.model):
         raise ValueError(
             "Snapshot model does not match this session: the compiled model differs. "
-            "Load the model (and assets) it was taken with, then restore."
+            "Load the model (and assets) it was taken with, set again any physics option that was changed in the "
+            "viewer window (there or in the MJCF <option>), then restore."
         )
     model = session.model
     vector = _vector(saved.state, mujoco.mj_stateSize(model, STATE_SPEC), "snapshot state")
