@@ -45,13 +45,16 @@ def _yielding(model) -> np.ndarray:
     return yielding
 
 
+def _corners(model, flex: int) -> np.ndarray:
+    first, count = int(model.flex_elemdataadr[flex]), int(model.flex_elemnum[flex])
+    corners = int(model.flex_dim[flex]) + 1
+    return model.flex_elem[first : first + count * corners].reshape(count, corners)
+
+
 def _held_elements(model, flex: int, yielding: np.ndarray) -> np.ndarray:
-    count, corners = int(model.flex_elemnum[flex]), int(model.flex_dim[flex]) + 1
     if model.flex_interp[flex]:
-        return np.arange(0 if yielding[flex_bodies(model, flex)].all() else count)
-    first = int(model.flex_elemdataadr[flex])
-    vertices = model.flex_elem[first : first + count * corners].reshape(count, corners)
-    bodies = model.flex_vertbodyid[model.flex_vertadr[flex] + vertices]
+        return np.arange(0 if yielding[flex_bodies(model, flex)].all() else model.flex_elemnum[flex])
+    bodies = model.flex_vertbodyid[model.flex_vertadr[flex] + _corners(model, flex)]
     return np.flatnonzero(~yielding[bodies].all(axis=1))
 
 
@@ -67,13 +70,14 @@ def _colliding(model, flex: int, kind: str, others: np.ndarray, parts=None) -> l
     return [Obstacle(kind, other, parts[other] if parts else slice(None)) for other in others[meets].tolist()]
 
 
-def _overlapping(low: np.ndarray, high: np.ndarray, begin: np.ndarray, end: np.ndarray) -> bool:
-    close = np.all((low <= end.max(axis=0)) & (high >= begin.min(axis=0)), axis=1)
-    low, high = low[close, None], high[close, None]
-    return any(
-        np.all((low <= end[part]) & (high >= begin[part]), axis=2).any()
+def _overlapping(low: np.ndarray, high: np.ndarray, begin: np.ndarray, end: np.ndarray) -> np.ndarray:
+    met = np.all((low <= end.max(axis=0)) & (high >= begin.min(axis=0)), axis=1)
+    low, high = low[met, None], high[met, None]
+    met[met] = np.any([
+        np.all((low <= end[part]) & (high >= begin[part]), axis=2).any(axis=1)
         for part in np.array_split(np.arange(len(begin)), len(begin) // PAIRED + 1)
-    )
+    ], axis=0)
+    return met
 
 
 @dataclass(frozen=True)
@@ -114,11 +118,30 @@ class UnlistedContacts:
         pressed = [soft for soft in self._soft_bodies if loaded[soft.dofs].any()]
         if not pressed:
             return False
-        motion = self._free_motion(data)
-        if any(self._near(data, motion, soft, soft.obstacles if soft.inside else soft.inner) for soft in pressed):
+        free = self._model.opt.timestep * data.cvel + self._gained(data, data.qacc_smooth)
+        if any(self._near(data, soft, soft.obstacles if soft.inside else soft.inner, free).any() for soft in pressed):
             return True
         others = [soft for soft in pressed if not soft.inside]
-        return len(others) < len(pressed) and not any(self._near(data, motion, s, s.obstacles) for s in others)
+        if any(soft.inner for soft in others):
+            response = np.zeros((1, self._model.nv))
+            mujoco.mj_solveM(self._model, data, response, listed[None])
+            push = self._gained(data, response[0])
+            for soft in others:
+                reached = self._near(data, soft, soft.inner, free, push)
+                if reached.any() and (reached & self._unexplained(data, soft, loaded, free)).any():
+                    return True
+        return len(others) < len(pressed) and not any(self._near(data, s, s.obstacles, free).any() for s in others)
+
+    def _unexplained(self, data, soft: SoftBody, loaded: np.ndarray, free: np.ndarray) -> np.ndarray:
+        model, flex = self._model, soft.flex
+        near = self._near(data, soft, soft.obstacles, free)
+        first, count = int(model.flex_vertadr[flex]), int(model.flex_vertnum[flex])
+        bodies, pressed = model.flex_vertbodyid[first : first + count], model.dof_bodyid[loaded & soft.dofs]
+        if model.flex_interp[flex] or not np.isin(pressed, bodies).all():
+            return np.full(len(near), not near.any())
+        corners, held = _corners(model, flex), np.zeros(count, dtype=bool)
+        held[corners[near]] = True
+        return (np.isin(bodies, pressed) & ~held)[corners].any(axis=1)
 
     def _listed(self, data) -> tuple[np.ndarray, np.ndarray]:
         nv, force = self._model.nv, data.efc_force
@@ -133,42 +156,54 @@ class UnlistedContacts:
         boxes = data.flexelem_aabb.reshape(-1, 6)[first : first + count][part]
         return boxes[:, :3], boxes[:, 3:]
 
-    def _boxes(self, data, obstacle: Obstacle):
-        index = obstacle.index
-        if obstacle.kind == "flex":
-            return np.zeros(3), np.eye(3), *self._elements(data, index, obstacle.part)
-        middles, halves = np.split(self._model.geom_aabb[index : index + 1], 2, axis=1)
-        return data.geom_xpos[index], data.geom_xmat[index].reshape(3, 3), middles, halves
-
-    def _free_motion(self, data) -> np.ndarray:
+    def _gained(self, data, acceleration: np.ndarray) -> np.ndarray:
         timestep = self._model.opt.timestep
         velocity, motion, axes = data.qvel.copy(), data.cvel.copy(), data.cdof_dot.copy()
-        data.qvel[:] = timestep * data.qacc_smooth
+        data.qvel[:] = timestep * acceleration
         mujoco.mj_comVel(self._model, data)
-        gained = data.cvel.copy()
+        gained = timestep * data.cvel
         data.qvel[:], data.cvel[:], data.cdof_dot[:] = velocity, motion, axes
-        return timestep * (motion + gained)
+        return gained
 
-    def _travel(self, data, motion: np.ndarray, flex: int) -> float:
+    def _shifts(self, data, motion: np.ndarray, flex: int) -> np.ndarray:
         model = self._model
         first, count = int(model.flex_vertadr[flex]), int(model.flex_vertnum[flex])
         bodies, places = model.flex_vertbodyid[first : first + count], data.flexvert_xpos[first : first + count]
-        if (bodies < 0).any():
+        if model.flex_interp[flex]:
             bodies = flex_bodies(model, flex)
             places = data.xpos[bodies]
         arms = places - data.subtree_com[model.body_rootid[bodies]]
-        return float(np.linalg.norm(motion[bodies, 3:] + np.cross(motion[bodies, :3], arms), axis=1).max())
+        return motion[bodies, 3:] + np.cross(motion[bodies, :3], arms)
 
-    def _near(self, data, motion: np.ndarray, soft: SoftBody, obstacles: list[Obstacle]) -> bool:
-        centers, sizes = self._elements(data, soft.flex)
-        reach = NEAR * sizes.max(axis=1) + self._travel(data, motion, soft.flex)
+    def _travel(self, data, free: np.ndarray, flex: int) -> float:
+        return float(np.linalg.norm(self._shifts(data, free, flex), axis=1).max())
+
+    def _swept(self, data, flex: int, push: np.ndarray | None, part=slice(None)) -> tuple[np.ndarray, np.ndarray]:
+        centers, sizes = self._elements(data, flex, part)
+        if push is None:
+            return centers, sizes
+        shifts = self._shifts(data, push, flex)
+        shifts = shifts[None] if self._model.flex_interp[flex] else shifts[_corners(self._model, flex)[part]]
+        low, high = np.minimum(shifts.min(axis=1), 0), np.maximum(shifts.max(axis=1), 0)
+        return centers + (low + high) / 2, sizes + (high - low) / 2
+
+    def _boxes(self, data, obstacle: Obstacle, push: np.ndarray | None):
+        index = obstacle.index
+        if obstacle.kind == "flex":
+            return np.zeros(3), np.eye(3), *self._swept(data, index, push, obstacle.part)
+        middles, halves = np.split(self._model.geom_aabb[index : index + 1], 2, axis=1)
+        return data.geom_xpos[index], data.geom_xmat[index].reshape(3, 3), middles, halves
+
+    def _near(self, data, soft: SoftBody, obstacles: list[Obstacle], free: np.ndarray, push=None) -> np.ndarray:
+        near = np.zeros(self._model.flex_elemnum[soft.flex], dtype=bool)
+        reach = NEAR * self._elements(data, soft.flex)[1].max(axis=1) + self._travel(data, free, soft.flex)
+        centers, sizes = self._swept(data, soft.flex, push)
         peel = _peel(self._model, "flex", soft.flex)
         for obstacle in obstacles:
             further = max(peel, _peel(self._model, obstacle.kind, obstacle.index))
             if obstacle.kind == "flex":
-                further += self._travel(data, motion, obstacle.index)
-            origin, axes, middles, halves = self._boxes(data, obstacle)
+                further += self._travel(data, free, obstacle.index)
+            origin, axes, middles, halves = self._boxes(data, obstacle, push)
             place, extent = (centers - origin) @ axes, sizes @ np.abs(axes) + (reach + further)[:, None]
-            if _overlapping(place - extent, place + extent, middles - halves, middles + halves):
-                return True
-        return False
+            near |= _overlapping(place - extent, place + extent, middles - halves, middles + halves)
+        return near
