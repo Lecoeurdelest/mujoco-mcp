@@ -37,6 +37,7 @@ TRACE_INCLUDE = ("qpos", "qvel", "sensors")
 MAX_FRAMES = 2000
 MAX_REPLY_VALUES = 200_000
 WARNING_CODES = re.compile(r"[a-z]+(, [a-z]+)*")
+MISSING_FILE = "opening file"
 
 REGISTRY = SessionRegistry()
 
@@ -96,9 +97,9 @@ def _samples() -> list[str]:
 
 
 def _model_paths(file_path: str) -> list[Path]:
-    given = typed_path(file_path).absolute()
-    path = given.resolve()
-    paths = [path] if Path(os.path.normpath(given)) == path else [given, path]
+    typed = typed_path(file_path)
+    path, given = typed.resolve(), Path(os.path.normpath(typed.absolute()))
+    paths = [given, path] if given != path and given.resolve() == path else [path]
     roots = os.environ.get("MUJOCO_MCP_MODEL_ROOTS")
     if roots:
         allowed = [typed_path(r).resolve() for r in roots.split(os.pathsep) if r]
@@ -127,7 +128,7 @@ def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
             "Provide exactly one of sample, file_path, xml_string. "
             f"Bundled samples: {', '.join(_samples())}."
         )
-    loader, hint, errors = mujoco.MjModel.from_xml_path, "", []
+    loader, hint, reasons = mujoco.MjModel.from_xml_path, "", []
     if sample:
         path = SAMPLES_DIR / f"{sample}.xml"
         if not path.is_file():
@@ -149,8 +150,14 @@ def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
         try:
             return _restore_adhesion(loader(argument)), source
         except Exception as exc:
-            errors.append(exc)
-    raise ValueError(f"Model load failed: {str(errors[0]).strip()}{hint}") from errors[0]
+            reason = str(exc).strip()
+        if MISSING_FILE not in reason:
+            reasons = [reason]
+            break
+        if reason not in reasons:
+            reasons.append(reason)
+    listed = "; next to the link's target: ".join(reasons)
+    raise ValueError(f"Model load failed: {listed}{hint}")
 
 
 def _ctrl_values(session, ctrl, current=None) -> np.ndarray:
