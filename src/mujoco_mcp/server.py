@@ -94,12 +94,15 @@ def _samples() -> list[str]:
     return sorted(p.stem for p in SAMPLES_DIR.glob("*.xml"))
 
 
-def _resolve_path(file_path: str) -> Path:
-    path = Path(file_path).expanduser().resolve()
+def _model_paths(file_path: str) -> list[Path]:
+    given = Path(file_path).expanduser().absolute()
+    path = given.resolve()
+    paths = [path] if Path(os.path.normpath(given)) == path else [given, path]
     roots = os.environ.get("MUJOCO_MCP_MODEL_ROOTS")
     if roots:
         allowed = [Path(r).expanduser().resolve() for r in roots.split(os.pathsep) if r]
-        if not any(path.is_relative_to(r) for r in allowed):
+        paths = [p for p in paths if any((p.parent.resolve() / p.name).is_relative_to(root) for root in allowed)]
+        if path not in paths:
             raise ValueError(
                 f"Path '{path}' is outside the directories allowed by MUJOCO_MCP_MODEL_ROOTS ({roots})."
             )
@@ -107,7 +110,13 @@ def _resolve_path(file_path: str) -> Path:
         raise ValueError(
             f"File not found: {path} (paths are resolved on the machine running the server)."
         )
-    return path
+    return paths
+
+
+def _restore_adhesion(model) -> "mujoco.MjModel":
+    if any(np.any(getattr(model, name, False)) for name in ("geom_adhesion", "pair_adhesion")):
+        model.flg_adhesion = True
+    return model
 
 
 def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
@@ -117,28 +126,30 @@ def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
             "Provide exactly one of sample, file_path, xml_string. "
             f"Bundled samples: {', '.join(_samples())}."
         )
-    hint = ""
+    loader, hint, errors = mujoco.MjModel.from_xml_path, "", []
     if sample:
         path = SAMPLES_DIR / f"{sample}.xml"
         if not path.is_file():
             raise ValueError(f"Unknown sample '{sample}'. Available: {', '.join(_samples())}.")
-        loader, argument, source = mujoco.MjModel.from_xml_path, str(path), f"sample:{sample}"
+        places = [(str(path), f"sample:{sample}")]
     elif file_path:
-        path = _resolve_path(file_path)
-        loader, argument, source = mujoco.MjModel.from_xml_path, str(path), clean_text(str(path))
-        if path.suffix.lower() == ".mjb":
+        paths = _model_paths(file_path)
+        places = [(str(path), clean_text(str(path))) for path in paths]
+        if any(path.suffix.lower() == ".mjb" for path in paths):
             loader = mujoco.MjModel.from_binary_path
             hint = (
                 f". An .mjb file loads only in the MuJoCo version that wrote it, and this server runs "
                 f"{mujoco.__version__}: load the MJCF .xml instead, or compile the file again."
             )
     else:
-        loader, argument, source = mujoco.MjModel.from_xml_string, xml_string, "xml_string"
+        loader, places = mujoco.MjModel.from_xml_string, [(xml_string, "xml_string")]
     mujoco.mj_setCacheCapacity(mujoco.mj_getCache(), 0)
-    try:
-        return loader(argument), source
-    except Exception as exc:
-        raise ValueError(f"Model load failed: {str(exc).strip()}{hint}") from exc
+    for argument, source in places:
+        try:
+            return _restore_adhesion(loader(argument)), source
+        except Exception as exc:
+            errors.append(exc)
+    raise ValueError(f"Model load failed: {str(errors[0]).strip()}{hint}") from errors[0]
 
 
 def _ctrl_values(session, ctrl, current=None) -> np.ndarray:
