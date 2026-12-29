@@ -313,7 +313,7 @@ def mujoco_load_model(
     idempotentHint=True, openWorldHint=False,
 ))
 def mujoco_model_info(session_id: str) -> dict:
-    """Detailed structure of a loaded model. Use before choosing ctrl values or interpreting qpos/qvel layout.
+    """Structure of a loaded model. Use before choosing ctrl values or interpreting qpos/qvel.
 
     Returns sizes, options, joints (type, range, qpos_adr, dof_adr), actuators, sensors, bodies, geoms,
     contact_pairs, mocap_bodies, cameras and keyframes.
@@ -322,7 +322,8 @@ def mujoco_model_info(session_id: str) -> dict:
     like bias); u is ctrl or, with dynamics, its integral or filtered value (timeconst in s, limits actrange).
     ctrl of a position or velocity servo (kp, kv) is the setpoint of that length or velocity, of a muscle its
     excitation 0..1, of a damper a factor (force = -kv*velocity*ctrl). input, if present, names what ctrl is.
-    delay: seconds until ctrl acts. disabled: true means ctrl has no effect.
+    delay: seconds until ctrl acts. disabled: ctrl has no effect.
+    actuatorfrcrange limits the total of all actuator forces on that joint or tendon.
     An actuator with several controls has ctrl_inputs instead of ctrlrange.
     """
     session = REGISTRY.get(session_id)
