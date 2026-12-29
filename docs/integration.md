@@ -76,6 +76,7 @@ To compare candidate commands, send them together with `mujoco_rollout`: it simu
 ## Timeouts, cancellation and retries
 
 - A failed or cancelled call leaves its session unchanged. A cancelled simulation stops within a fraction of a second; compiling a model cannot be interrupted, but no session is created afterwards.
+- Every cancelled call is still answered, and the answer is true: an error that says the call changed nothing, or the normal result when the work was already done. Clients that keep listening can tell the two apart; the others compare `steps_taken`.
 - The exception is stepping into an instability or an engine error: the session is held at the last good state, `runtime_error` names the failing step, and stepping needs `mujoco_reset` or a snapshot first.
 - A client-side timeout is not always a cancellation. The Python SDK's `read_timeout_seconds` only stops waiting: the call still finishes on the server, and a blind retry steps the session again. Note `steps_taken` before the call and compare it with `mujoco_get_state` before you repeat a step, or allow more time than the call needs.
 - `mujoco_list_sessions` answers while other calls run and marks their sessions `busy`.
@@ -91,7 +92,7 @@ To compare candidate commands, send them together with `mujoco_rollout`: it simu
 | `joint_noise_std` | Named hinge/slide joint → nonnegative Gaussian initial-position standard deviation. The draw depends only on `seed` and the joint name, so configuring another joint does not change it |
 | `mocap_positions` | Named mocap body → absolute world `[x,y,z]`, meters |
 | `mocap_quaternions` | Named mocap body → unit quaternion `[w,x,y,z]` |
-| `geom_friction` | Named geom → three nonnegative coefficients `[sliding,torsional,rolling]` |
+| `geom_friction` | Named geom → three nonnegative coefficients `[sliding,torsional,rolling]`; contacts use the torsional one from `condim` 4 and the rolling one at `condim` 6 |
 | `pair_friction` | Named explicit contact pair → five nonnegative coefficients `[sliding1,sliding2,torsional,rolling1,rolling2]` |
 | `ctrl_bias` | Additive full vector, length `nu`, in each actuator's input units |
 | `sensor_noise_std` | Named sensor → nonnegative Gaussian observation standard deviation, in that sensor's units |
@@ -100,7 +101,7 @@ To compare candidate commands, send them together with `mujoco_rollout`: it simu
 
 For example, a slide-joint position offset of 0.0005 means 0.5 mm; a hinge offset of 0.01745 is approximately 1°. Free/ball-joint offsets are not sampled by this configuration API. For those models, compute a full initial `qpos` in the caller, apply it with `mujoco_set_state`, then capture a snapshot; restore that snapshot between paired runs. `set_state` is not a full integration-state restore.
 
-MuJoCo combines dynamic geom friction according to geom priorities; with equal priority it uses the component-wise maximum. Explicit `<contact><pair .../></contact>` entries use their own coefficients. Set both relevant geoms or configure a named pair as appropriate; changing just one geom may not change the effective contact friction. The reply lists such cases in `notes`, naming the geoms whose coefficients win. See the [MuJoCo contact-parameter rules](https://mujoco.readthedocs.io/en/stable/modeling.html#contact-parameters). This API does not override solver settings or the model's global contact-override flag.
+MuJoCo combines dynamic geom friction according to geom priorities; with equal priority it uses the component-wise maximum. Explicit `<contact><pair .../></contact>` entries use their own coefficients. Set both relevant geoms or configure a named pair as appropriate; changing just one geom may not change the effective contact friction. The reply lists such cases in `notes` with the reason: a named geom or flex whose coefficients win, a frictionless contact (`condim` 1), an explicit pair, or a geom that nothing can touch. See the [MuJoCo contact-parameter rules](https://mujoco.readthedocs.io/en/stable/modeling.html#contact-parameters). This API does not override solver settings or the model's global contact-override flag.
 
 Control bias is added **once** to caller commands, including partial named updates. Returned `ctrl` is the value sent to MuJoCo before its actuator clamping; `clamped_ctrl` (present when clamping changes something) is the value in effect, and `commanded_ctrl` (present when bias is nonzero) is the pre-bias command. Controls persist until changed.
 
@@ -135,7 +136,7 @@ The force limit is **per guarded call**, not a permanent session-wide monitor. O
 
 Set `record_every=N` on guarded stepping to capture an in-response trajectory. Zero disables recording. The server checks the worst-case frame count before advancing and caps each call at 2,000 frames and 10,000 physics steps. Increase the interval or split long runs into bounded calls; no background log grows in server memory.
 
-The initial state, every Nth step, terminal state and trip state are included (without duplicate frames). Each frame contains `time`, `steps_taken`, the raw contact `wrench`, the cumulative per-call `peak_force_N` and `guard_triggered`, plus the state blocks named in `trace_include`: `qpos`, `qvel` and `sensors` by default; add `ctrl`, `sensors_raw`, `bodies` (world poses for visual replay) or `contacts` when you need them. State views are rounded to `precision` decimals (default 9); wrench measurements are unrounded. A trace of more than 200,000 numbers is refused before any physics runs.
+The initial state, every Nth step, terminal state and trip state are included (without duplicate frames). Each frame contains `time`, `steps_taken`, the raw contact `wrench`, the cumulative per-call `peak_force_N` and `guard_triggered`, plus the state blocks named in `trace_include`: `qpos`, `qvel` and `sensors` by default; add `ctrl`, `sensors_raw`, `bodies` (world poses for visual replay) or `contacts` when you need them. State views are rounded to `precision` decimals (default 9); wrench measurements are unrounded. A trace of more than 200,000 numbers is refused, and the session keeps its state.
 
 The response includes `trace_hash`, `provenance`, and final state/guard results. The hash covers the frames only, not the session name or viewer, so two runs with the same start, commands and recording options give the same hash. A trace is suitable for visual replay and plots, not exact physics restoration. A browser renderer still needs the model's geometry/assets from the consuming project.
 
