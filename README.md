@@ -185,7 +185,7 @@ Errors come back with `isError=true` and an actionable message (valid session id
 
 ## Loading your own models
 
-- `file_path`: any MJCF `.xml` (relative includes/assets resolve normally) or compiled `.mjb`, resolved on the machine running the server. An `.mjb` loads only in the MuJoCo version that wrote it. Meshes, textures and height fields are read again on every load, so regenerated files take effect. If the path is a symbolic link, all includes and assets are taken from the folder of the link or, when one is missing there, all of them from the folder of its target. The two folders are not mixed; `source` in the reply names the file that was used.
+- `file_path`: any MJCF `.xml` (relative includes/assets resolve normally) or compiled `.mjb`, resolved on the machine running the server. An `.mjb` loads only in the MuJoCo version that wrote it. Meshes, textures and height fields are read again on every load, so regenerated files take effect. If the path is a symbolic link, all includes and assets are taken from the folder of the link or, when one is missing there, all of them from the folder of its target; in a chain of links the folders in between come last. The folders are not mixed; `source` in the reply names the file that was used.
 - MuJoCo Menagerie: `git clone https://github.com/google-deepmind/mujoco_menagerie`, then `file_path=".../mujoco_menagerie/franka_emika_panda/scene.xml"`.
 - `xml_string`: for models generated on the fly by the agent. Relative file names in it are resolved from the folder the server was started in.
 
