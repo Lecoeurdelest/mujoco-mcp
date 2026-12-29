@@ -107,6 +107,10 @@ if __name__ == "__main__":
             error = error.exceptions[0]
         if isinstance(error, RuntimeError):
             sys.exit(str(error))
+        if isinstance(error, httpx.HTTPStatusError):
+            code, host = error.response.status_code, error.request.url.host
+            advice = f" Start it with --allowed-host {host}, or connect to 127.0.0.1." if code == 421 else ""
+            sys.exit(f"The server at {url} refused the request (HTTP {code}).{advice}")
         if not isinstance(error, (httpx.HTTPError, httpx.InvalidURL, McpError, TimeoutError)):
             raise
         reason = next(iter(str(error).splitlines()), type(error).__name__)

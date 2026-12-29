@@ -13,7 +13,7 @@ def parse(result):
 
 
 async def main() -> None:
-    params = StdioServerParameters(command=sys.executable, args=["-m", "mujoco_mcp.server"])
+    params = StdioServerParameters(command=sys.executable, args=["-P", "-m", "mujoco_mcp.server"])
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
