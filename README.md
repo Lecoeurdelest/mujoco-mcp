@@ -37,7 +37,7 @@ mujoco_step({"session_id":"main","nsteps":100,"ctrl":[0.2]})
 mujoco_get_state({"session_id":"main"})
 ```
 
-Use the MCP play/pause tools for playback. State responses include `viewer_open`, `running`, and `runtime_error`. Closing the window pauses the session but keeps its state available; `mujoco_open_viewer` reopens it. One window per server is supported; close that viewer before opening another session. Reset pauses playback and clears runtime errors. Sessions are in memory and end when the server stops.
+Use the MCP play/pause tools for playback. State responses include `viewer_open`, `running`, and `runtime_error`. The window and the tools share one state: a control slider, a dragged body or an equality constraint that you change in the window changes the session at once. Closing the window pauses the session but keeps its state available; `mujoco_open_viewer` reopens it. One window per server is supported; close that viewer before opening another session. Reset pauses playback and clears runtime errors. Sessions are in memory and end when the server stops.
 
 Verify the connection without changing the model:
 
@@ -108,7 +108,7 @@ uv run mujoco-mcp --transport streamable-http --port 8000  # HTTP, binds 127.0.0
 Conventions:
 
 - Each result carries the same payload twice: `structuredContent` (an object, no parsing needed) and a compact JSON text block. `mujoco_render` adds an image block. `ctrl` follows actuator order. For `qpos`/`qvel`, use joint types and `qpos_adr`/`dof_adr` from `mujoco_model_info`: free and ball joints occupy multiple entries.
-- `ctrl` is either a full vector in actuator order or `{actuator_name: value}` for a subset; it persists on the session until changed. `mujoco_model_info` gives each actuator's `type`: a `motor` takes a force or torque, a `position` or `velocity` servo a setpoint. For types that do not say it, such as `general`, it lists the force law (`gain`, `bias`, `dynamics`); `disabled: true` marks an actuator whose `ctrl` has no effect. An actuator with several inputs takes them as `name[0]`, `name[1]`, …, and its `ctrl_inputs` say what each one means.
+- `ctrl` is either a full vector in actuator order or `{actuator_name: value}` for a subset; it persists on the session until changed. `mujoco_model_info` gives each actuator's `type`: a `motor` takes a force or torque, a `position` or `velocity` servo a setpoint. For types that do not say it, such as `general`, it lists the force law (`gain`, `bias`, `dynamics`); `disabled: true` marks an actuator whose `ctrl` has no effect. An `actuatorfrcrange` on a joint, or `tendon_actuatorfrcrange` on an actuator's tendon, limits the total of all actuator forces there. An actuator with several inputs takes them as `name[0]`, `name[1]`, …, and its `ctrl_inputs` say what each one means.
 - The engine clamps `ctrl` to `ctrlrange`. When that happens, state replies add `clamped_ctrl`, the values in effect, whatever `include` selects.
 - `include` selects state blocks: `qpos`, `qvel`, `ctrl`, `sensors` (the default four), `sensors_raw` (without configured observation noise), `bodies` (world-frame pos/quat), `contacts` (geom pairs, penetration depth, normal force; capped at 20). Wrench/guard calculations use all contacts, not this display cap.
 - `precision` (default 5, in guarded stepping 9) rounds state views; wrench values and snapshots are unrounded. Use snapshots for exact continuation, not rounded `get_state` results.
@@ -145,7 +145,7 @@ import sys
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-params = StdioServerParameters(command=sys.executable, args=["-m", "mujoco_mcp.server"])
+params = StdioServerParameters(command=sys.executable, args=["-P", "-m", "mujoco_mcp.server"])
 async with stdio_client(params) as (read, write):
     async with ClientSession(read, write) as session:
         await session.initialize()
@@ -156,7 +156,7 @@ async with stdio_client(params) as (read, write):
         )
 ```
 
-`sys.executable` works in the environment that has this package. From another environment, use the absolute path of this checkout's `.venv/bin/python`.
+`sys.executable` works in the environment that has this package. From another environment, use the absolute path of this checkout's `.venv/bin/python`. `-P` keeps Python files in the client's working directory from shadowing the server's imports.
 
 To surface the tools to a Claude (or any tool-calling) model, map them 1:1 and route `tool_use` back through the session. Pass on every content block: `mujoco_render` returns its picture as a second one.
 
@@ -185,7 +185,7 @@ Errors come back with `isError=true` and an actionable message (valid session id
 
 ## Loading your own models
 
-- `file_path`: any MJCF `.xml` (relative includes/assets resolve normally) or compiled `.mjb`, resolved on the machine running the server. An `.mjb` loads only in the MuJoCo version that wrote it. Meshes, textures and height fields are read again on every load, so regenerated files take effect.
+- `file_path`: any MJCF `.xml` (relative includes/assets resolve normally) or compiled `.mjb`, resolved on the machine running the server. An `.mjb` loads only in the MuJoCo version that wrote it. Meshes, textures and height fields are read again on every load, so regenerated files take effect. If the path is a symbolic link, includes and assets are looked up next to the link first, then next to its target.
 - MuJoCo Menagerie: `git clone https://github.com/google-deepmind/mujoco_menagerie`, then `file_path=".../mujoco_menagerie/franka_emika_panda/scene.xml"`.
 - `xml_string`: for models generated on the fly by the agent.
 
@@ -220,7 +220,7 @@ For stdio clients such as Claude Desktop, copy the `mujoco` entry that `make std
 ## Notes
 
 - Deterministic manual stepping: same model + same reset + same ctrl/step sequence reproduces the trajectory. Real-time playback uses wall-clock scheduling and is not a deterministic control interface.
-- Tools run on worker threads: a long step or model load in one session does not block others, the connection or `mujoco_list_sessions`, which marks such a session `busy`. Calls to the same session run in arrival order.
+- Tools run on worker threads: a long step or model load in one session does not block others, the connection or `mujoco_list_sessions`, which marks a session with an unfinished call `busy`; a session whose model is still loading is not listed yet. Calls to the same session run in arrival order.
 - Every physics step is checked for divergence, a full contact buffer and other engine warnings. The error names the failing step and gives recovery guidance instead of NaN payloads.
 - State lives in server memory; run one server process per trusted consumer. stdio has no auth; streamable HTTP binds `127.0.0.1` — put a reverse proxy with auth in front before exposing it. HTTP requests are accepted only for loopback `Host` names; add `--allowed-host NAME` (repeatable) for each other name or address clients or the proxy use, without scheme or port. This prevents DNS rebinding and is not authentication.
 - HTTP requests may be up to 64 MiB, enough for large `xml_string` models and rollouts.
