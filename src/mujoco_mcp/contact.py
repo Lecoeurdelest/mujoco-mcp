@@ -4,6 +4,7 @@ import mujoco
 import numpy as np
 
 from .cancellation import check_cancelled
+from .flexes import UnlistedContacts, flex_bodies
 from .names import Names
 from .stepping import (
     STEPPED, Failure, NotMeasurable, attempt, awake_view, can_sleep, capture, refresh, sleeping, warning_counts,
@@ -11,15 +12,6 @@ from .stepping import (
 
 NOTHING = np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3))
 CORRECTED_STAGE_ROTATION = mujoco.mj_version() >= 4_000_000
-
-
-def flex_bodies(model, flex: int) -> np.ndarray:
-    parts = []
-    for kind in ("vert", "node"):
-        first, count = (int(getattr(model, f"flex_{kind}{field}")[flex]) for field in ("adr", "num"))
-        parts.append(getattr(model, f"flex_{kind}bodyid")[first : first + count])
-    bodies = np.concatenate(parts)
-    return bodies[bodies >= 0]
 
 
 def activation_trees(model) -> np.ndarray:
@@ -48,6 +40,7 @@ class ContactLoad:
         self._soft_inside = np.zeros(model.nflex + 1, dtype=bool)
         for flex in range(model.nflex):
             self._soft_inside[flex] = bodies[flex_bodies(model, flex)].any()
+        self._unlisted = UnlistedContacts(model, bodies, self._soft_inside)
         if can_sleep(model):
             self._geom_tree = model.body_treeid[model.geom_bodyid]
             widths = np.diff(np.concatenate([model.jnt_qposadr, [model.nq]]))
@@ -80,13 +73,14 @@ class ContactLoad:
         }
 
     def _external(self, data, at_rest=None, resting=False):
-        if not data.ncon:
+        unlisted = self._unlisted.touching(data)
+        if not data.ncon and not unlisted:
             return NOTHING
         contacts = data.contact
         geoms = contacts.geom.reshape(-1, 2)
         soft = geoms < 0
         sides = np.where(soft, self._soft_inside[contacts.flex.reshape(-1, 2)], self._inside[geoms])
-        if np.any(soft.any(axis=1) & sides.any(axis=1)):
+        if unlisted or np.any(soft.any(axis=1) & sides.any(axis=1)):
             raise NotMeasurable(
                 "Contact forces are measured between rigid geoms only, and a flex touches this body "
                 f"at t={data.time:.6g} s."

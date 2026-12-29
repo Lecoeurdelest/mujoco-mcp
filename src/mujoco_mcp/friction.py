@@ -1,7 +1,7 @@
 import mujoco
 import numpy as np
 
-from .contact import flex_bodies
+from .flexes import flex_bodies
 from .names import Names
 
 MAX_PARTNERS = 3

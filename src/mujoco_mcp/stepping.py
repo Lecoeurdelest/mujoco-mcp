@@ -213,7 +213,7 @@ def attempt(action: Callable[[], None], data, warnings_before, checked=EVALUATED
 
 def advice(model, reason: str) -> str:
     reason = reason.lower()
-    if "support" in reason:
+    if "support" in reason or "requires" in reason:
         return "Change the model option that the message names; for sleep, turn the sleep flag off."
     if any(word in reason for word in ("contactfull", "cnstrfull", "memory", "stack", "arena")):
         return (
