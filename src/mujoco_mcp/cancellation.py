@@ -1,3 +1,4 @@
+import logging
 from contextlib import suppress
 from contextvars import ContextVar
 
@@ -7,6 +8,8 @@ from anyio.abc import ObjectReceiveStream, ObjectSendStream
 from mcp.types import JSONRPCError, JSONRPCNotification, JSONRPCRequest, JSONRPCResponse
 
 _SCOPES: ContextVar[dict] = ContextVar("mujoco_mcp_cancel_scopes")
+
+logger = logging.getLogger(__name__)
 
 
 class _Inbox(ObjectReceiveStream):
@@ -28,8 +31,12 @@ class _Inbox(ObjectReceiveStream):
                 if isinstance(request_id, (int, str)) and request_id in self._scopes:
                     self._scopes[request_id].cancel()
                 continue
-            if isinstance(root, JSONRPCRequest) and root.method == "tools/call":
-                self._scopes[root.id] = anyio.CancelScope()
+            if isinstance(root, JSONRPCRequest):
+                if root.id in self._scopes:
+                    logger.warning("Ignored a %s request that reuses the id of a call in progress", root.method)
+                    continue
+                if root.method == "tools/call":
+                    self._scopes[root.id] = anyio.CancelScope()
             return message
 
     async def aclose(self) -> None:
