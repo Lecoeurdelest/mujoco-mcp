@@ -188,7 +188,10 @@ def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
         return incomplete
     if MISSING_FILE in reasons[0]:
         folders = dict.fromkeys(str(folder) for _, _, folder in places)
-        hint = f" (relative names are resolved from {', then from '.join(folders)}){hint}"
+        hint = (
+            f" (relative names are resolved from {', then from '.join(folders)}; "
+            f"inside an attached model, from that model's folder){hint}"
+        )
     raise ValueError(f"Model load failed: {'; '.join(reasons)}{hint}")
 
 
