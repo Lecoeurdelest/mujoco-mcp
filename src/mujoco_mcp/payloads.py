@@ -9,6 +9,7 @@ from .stepping import awake_view
 STATE_BLOCKS = ("qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies", "contacts")
 DEFAULT_BLOCKS = ("qpos", "qvel", "ctrl", "sensors")
 MAX_CONTACTS_LISTED = 20
+GRAVITY_OFF = int(mujoco.mjtDisableBit.mjDSBL_GRAVITY)
 
 
 def check_blocks(include, allowed=STATE_BLOCKS, default=DEFAULT_BLOCKS) -> tuple[str, ...]:
@@ -149,7 +150,7 @@ def model_info(session) -> dict:
         },
         "options": {
             "timestep": float(model.opt.timestep),
-            "gravity": finite(model.opt.gravity),
+            "gravity": [0.0] * 3 if model.opt.disableflags & GRAVITY_OFF else finite(model.opt.gravity),
             "integrator": _enum_label(mujoco.mjtIntegrator, int(model.opt.integrator), "mjINT_"),
         },
         "joints": [

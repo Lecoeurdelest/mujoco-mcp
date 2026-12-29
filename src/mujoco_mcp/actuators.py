@@ -9,6 +9,10 @@ IMPLIED_DYNAMICS = {"intvelocity": "integrator", "muscle": "muscle", "dcmotor": 
 MAX_DISABLED_GROUP = 30
 DELAYS_ONLY_FIRST_INPUT = mujoco.mj_version() < 3_014_000
 CLAMPING_OFF = int(mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
+UNDEFINED_INPUTS = (
+    "With a delay, this MuJoCo version feeds the inputs after the first an undefined value, not their ctrl, "
+    "so this actuator can miss its target: remove the delay or use MuJoCo 3.14 or later."
+)
 
 
 class Controls:
@@ -145,18 +149,22 @@ def _disabled(model, i: int) -> bool:
     )
 
 
+def _servo_limits(ki: float, imax: float, slewmax: float) -> dict:
+    return {**({"imax": imax} if ki and imax else {}), **({"slewmax": slewmax} if slewmax else {})}
+
+
 def _gains(model, i: int, kind: str, inputs: list[str]) -> dict:
-    gains, biases = model.actuator_gainprm[i], model.actuator_biasprm[i]
+    gains, biases, states = model.actuator_gainprm[i], model.actuator_biasprm[i], model.actuator_dynprm[i]
     if kind in ("motor", "adhesion", "general", "cylinder"):
         return _law(model, i)
     if kind in ("position", "intvelocity", "orientation"):
         values = {"kp": gains[0], "kv": -biases[2]}
     elif kind == "pid":
-        values = {"kp": -biases[1], "kv": -biases[2], "ki": gains[0]}
+        values = {"kp": -biases[1], "kv": -biases[2], "ki": gains[0], **_servo_limits(gains[0], states[0], states[1])}
     elif kind == "dcmotor":
         values = {"motorconst": gains[1], "resistance": gains[0]}
         if inputs != ["voltage"]:
-            values.update(kp=gains[4], ki=gains[5], kd=gains[6])
+            values.update(kp=gains[4], ki=gains[5], kd=gains[6], **_servo_limits(gains[5], states[8], states[7]))
     elif kind == "velocity":
         values = {"kv": gains[0]}
     elif kind == "damper":
@@ -227,9 +235,10 @@ def describe(model, names: Names, controls: Controls) -> list[dict]:
             item["ctrl_inputs"] = [
                 {"name": controls.names[start + k], **meanings[k], "ctrlrange": ranges[k]} for k in range(size)
             ]
-            if DELAYS_ONLY_FIRST_INPUT and model.actuator_delay[i]:
+            if DELAYS_ONLY_FIRST_INPUT and size and model.actuator_delay[i]:
                 for ignored in item["ctrl_inputs"][1:]:
                     ignored["disabled"] = True
+                item["note"] = UNDEFINED_INPUTS
         if int(model.actuator_trntype[i]) not in WITHOUT_GEAR:
             item["gear"] = _gear(model, i)
         item.update(**_gains(model, i, kind, inputs), **_dynamics(model, i, kind))
