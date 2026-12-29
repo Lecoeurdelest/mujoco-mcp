@@ -11,7 +11,7 @@ Terminal 1:
   --model projects/mini_project/mini_arm.xml
 ```
 
-The server opens a MuJoCo window with the arm paused.
+The server opens a MuJoCo window with the arm paused. `make project-server` does the same.
 
 Terminal 2:
 
@@ -19,6 +19,8 @@ Terminal 2:
 .venv/bin/python projects/mini_project/run_demo.py
 ```
 
-The arm visits the red target markers and returns to the first marker. Every command and state response travels through the MCP endpoint at `http://127.0.0.1:8000/mcp`.
+The arm visits the red target markers and returns to the first marker. Every command and state response travels through the MCP endpoint at `http://127.0.0.1:8000/mcp`. `make project-demo` runs the same client.
 
 The server should remain paused while this demo uses deterministic `mujoco_step` calls. The script leaves the window and final state open after it finishes.
+
+The demo looks for the session that holds `mini_arm.xml`. If the server has none, for example because it was started with another model, the demo loads the arm into a session of its own, without a window, and closes it at the end. It never drives a session that holds another model.

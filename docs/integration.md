@@ -11,11 +11,11 @@ make install
 make server-headless PORT=8001
 ```
 
-Use `http://127.0.0.1:8001/mcp` with a Streamable HTTP MCP client. This URL is not a REST API or dashboard, and localhost is reachable only on the server machine. The headless target starts no viewer and loads no model. Multiple independent sessions are supported; they are shared between clients of the same server, not private per connection. Give each experiment runner its own session, and serialize control calls within that session. Sessions advance concurrently; calls to the same session are executed in arrival order.
+Use `http://127.0.0.1:8001/mcp` with a Streamable HTTP MCP client. This URL is not a REST API or dashboard, and localhost is reachable only on the server machine. The headless target starts no viewer and loads no model. Multiple independent sessions are supported; they are shared between clients of the same server, not private per connection. Give each experiment runner its own session, and serialize control calls within that session. Sessions advance concurrently; calls to the same session are executed in arrival order. HTTP requests may be up to 64 MiB.
 
 For stdio, launch `/absolute/path/to/mujoco-mcp/.venv/bin/python -m mujoco_mcp.server`; the client owns that server's lifetime. Use `start.sh` instead if you need the native viewer on macOS. The server controls its own MuJoCo instance/window, not a previously opened standalone DMG app.
 
-Here is a runnable HTTP client for the bundled contact model. Run it in the checkout's `.venv`, or install the `mcp` v1 Python SDK in the consuming project's environment. The 20 N threshold here only demonstrates stopping; it is not a recommended insertion-force limit.
+Here is a runnable HTTP client for the bundled contact model. Run it in the checkout's `.venv`, or install the MCP Python SDK in the consuming project's environment: `pip install "mcp>=1.24,<2"` (`streamable_http_client` does not exist in older v1 releases). The 20 N threshold here only demonstrates stopping; it is not a recommended insertion-force limit.
 
 ```python
 import asyncio
@@ -69,9 +69,16 @@ async def main():
 asyncio.run(main())
 ```
 
-For an actuated model, pass `ctrl=[...]` in model actuator order or `ctrl={"actuator_name": value}`. `mujoco_model_info` supplies actuator ranges, joint state addresses, sensor names, geom/contact-pair names, and mocap bodies. Define stable names in the MJCF for anything you want to configure by name.
+For an actuated model, pass `ctrl=[...]` in model actuator order or `ctrl={"actuator_name": value}`. `mujoco_model_info` supplies actuator types, targets and ranges, joint state addresses, sensor names, geom/contact-pair names, mocap bodies and cameras. Check the actuator type before choosing a value: a `motor` takes a force or torque, a `position` or `velocity` servo a setpoint. Define stable names in the MJCF for anything you want to configure by name; unnamed elements get generated names such as `geom3` that change when the model does.
 
 To compare candidate commands, send them together with `mujoco_rollout`: it simulates them in parallel from the current state and leaves the session untouched. It applies no force limit, so execute the selected command through `mujoco_step_guarded` when contact matters. `mujoco_render` returns a PNG of the current state for visual checks or incident records.
+
+## Timeouts, cancellation and retries
+
+- A failed or cancelled call leaves its session unchanged. A cancelled simulation stops within a fraction of a second; compiling a model cannot be interrupted, but no session is created afterwards.
+- The exception is stepping into an instability or an engine error: the session is held at the last good state, `runtime_error` names the failing step, and stepping needs `mujoco_reset` or a snapshot first.
+- A client-side timeout is not always a cancellation. The Python SDK's `read_timeout_seconds` only stops waiting: the call still finishes on the server, and a blind retry steps the session again. Note `steps_taken` before the call and compare it with `mujoco_get_state` before you repeat a step, or allow more time than the call needs.
+- `mujoco_list_sessions` answers while other calls run and marks their sessions `busy`.
 
 ## Reproducible conditions
 
@@ -81,7 +88,7 @@ To compare candidate commands, send them together with `mujoco_rollout`: it simu
 |---|---|
 | `seed` | Integer 0…2³²−1, default 0 |
 | `joint_offsets` | Named hinge/slide joint → additive initial offset from model `qpos0`; radians/meters |
-| `joint_noise_std` | Named hinge/slide joint → nonnegative Gaussian initial-position standard deviation |
+| `joint_noise_std` | Named hinge/slide joint → nonnegative Gaussian initial-position standard deviation. The draw depends only on `seed` and the joint name, so configuring another joint does not change it |
 | `mocap_positions` | Named mocap body → absolute world `[x,y,z]`, meters |
 | `mocap_quaternions` | Named mocap body → unit quaternion `[w,x,y,z]` |
 | `geom_friction` | Named geom → three nonnegative coefficients `[sliding,torsional,rolling]` |
@@ -89,19 +96,19 @@ To compare candidate commands, send them together with `mujoco_rollout`: it simu
 | `ctrl_bias` | Additive full vector, length `nu`, in each actuator's input units |
 | `sensor_noise_std` | Named sensor → nonnegative Gaussian observation standard deviation, in that sensor's units |
 | `wrench_force_noise_std` | Gaussian observation noise per world force axis, in N; default 0 |
-| `metadata` | Caller-owned string tags such as `trial_id`, `code_commit`, `param_version`; at most 16 KiB |
+| `metadata` | Caller-owned string tags such as `trial_id`, `code_commit`, `param_version`; at most 16 KiB of UTF-8 |
 
 For example, a slide-joint position offset of 0.0005 means 0.5 mm; a hinge offset of 0.01745 is approximately 1°. Free/ball-joint offsets are not sampled by this configuration API. For those models, compute a full initial `qpos` in the caller, apply it with `mujoco_set_state`, then capture a snapshot; restore that snapshot between paired runs. `set_state` is not a full integration-state restore.
 
-MuJoCo combines dynamic geom friction according to geom priorities; with equal priority it uses the component-wise maximum. Explicit `<contact><pair .../></contact>` entries use their own coefficients. Set both relevant geoms or configure a named pair as appropriate; changing just one geom may not change the effective contact friction. See the [MuJoCo contact-parameter rules](https://mujoco.readthedocs.io/en/stable/modeling.html#contact-parameters). This API does not override solver settings or the model's global contact-override flag.
+MuJoCo combines dynamic geom friction according to geom priorities; with equal priority it uses the component-wise maximum. Explicit `<contact><pair .../></contact>` entries use their own coefficients. Set both relevant geoms or configure a named pair as appropriate; changing just one geom may not change the effective contact friction. The reply lists such cases in `notes`, naming the geoms whose coefficients win. See the [MuJoCo contact-parameter rules](https://mujoco.readthedocs.io/en/stable/modeling.html#contact-parameters). This API does not override solver settings or the model's global contact-override flag.
 
-Control bias is added **once** to caller commands, including partial named updates. Returned `ctrl` is the value sent to MuJoCo before its actuator clamping; `commanded_ctrl` (present when bias is nonzero) is the pre-bias command. Controls persist until changed.
+Control bias is added **once** to caller commands, including partial named updates. Returned `ctrl` is the value sent to MuJoCo before its actuator clamping; `clamped_ctrl` (present when clamping changes something) is the value in effect, and `commanded_ctrl` (present when bias is nonzero) is the pre-bias command. Controls persist until changed.
 
 Observation noise does not perturb physical state, `sensordata`, or force-guard decisions. `sensors` contains noisy observations; request `include=["sensors", "sensors_raw"]` to compare them. Draws are deterministic for a given seed, physics-step count, explicit state-edit revision, and channel; repeatedly reading the same state does not draw new noise. Same seed and same command/stepping schedule produce the same observations in the tested environment. Use closed-viewer stepping for experiments; interactive perturbations and wall-clock playback are not reproducible.
 
 ## Force, torque and stopping
 
-`mujoco_get_wrench(session_id, body_name)` measures external rigid-geom contacts on the requested non-world body and all descendants. Internal contacts within that subtree are excluded; flex contacts are explicitly unsupported. Unlike the 20-contact display summary, it considers every contact.
+`mujoco_get_wrench(session_id, body_name)` measures external rigid-geom contacts on the requested non-world body and all descendants. Internal contacts within that subtree are excluded. A flex that touches the subtree is an error, because its contact forces cannot be attributed; flexes elsewhere in the scene do not matter. Sleeping bodies are measured as if awake. Unlike the 20-contact display summary, it considers every contact.
 
 - `force_xyz_N`: raw signed resultant force in world axes, N.
 - `torque_xyz_Nm`: raw resultant torque about the requested body's origin, in world axes, N·m; includes contact moments and moment arms.
@@ -111,7 +118,7 @@ Observation noise does not perturb physical state, `sensordata`, or force-guard 
 
 The engine supplies a contact-local 6D wrench via [mj_contactForce](https://mujoco.readthedocs.io/en/stable/APIreference/APIfunctions.html#mj-contactforce); this server transforms it into world axes and sums it. This is **contact-only**, not a general wrist F/T reading including joint reactions or all externally applied forces. For modeled force/torque sensors, define them in MJCF and read `sensors`/`sensors_raw`.
 
-`mujoco_step_guarded` checks the raw scalar contact load before stepping and at every physics-step boundary. It retains the maximum force used in integration or recomputed at the new pose, independently of trace sampling. It returns:
+`mujoco_step_guarded` checks the raw scalar contact load before stepping and at every physics-step boundary. It retains the maximum force used in integration or recomputed at the new pose, independently of trace sampling. With the RK4 integrator this includes the intermediate stages, so `peak_force_N` can exceed the force at every step boundary. It returns:
 
 ```text
 guard: {
@@ -128,11 +135,13 @@ The force limit is **per guarded call**, not a permanent session-wide monitor. O
 
 Set `record_every=N` on guarded stepping to capture an in-response trajectory. Zero disables recording. The server checks the worst-case frame count before advancing and caps each call at 2,000 frames and 10,000 physics steps. Increase the interval or split long runs into bounded calls; no background log grows in server memory.
 
-The initial state, every Nth step, terminal state and trip state are included (without duplicate frames). Each frame contains simulation time, total step count, `qpos`, `qvel`, controls, noisy/raw sensors, world body poses, raw contact wrench and cumulative per-call `peak_force_N`. State views are rounded to 9 decimals; wrench measurements are unrounded. The response includes `trace_hash`, `provenance`, and final state/guard results. A trace is suitable for visual replay and plots, not exact physics restoration. A browser renderer still needs the model's geometry/assets from the consuming project.
+The initial state, every Nth step, terminal state and trip state are included (without duplicate frames). Each frame contains `time`, `steps_taken`, the raw contact `wrench`, the cumulative per-call `peak_force_N` and `guard_triggered`, plus the state blocks named in `trace_include`: `qpos`, `qvel` and `sensors` by default; add `ctrl`, `sensors_raw`, `bodies` (world poses for visual replay) or `contacts` when you need them. State views are rounded to `precision` decimals (default 9); wrench measurements are unrounded. A trace of more than 200,000 numbers is refused before any physics runs.
 
-For continuation, capture `mujoco_get_snapshot` while paused. It serializes the unrounded `mjSTATE_INTEGRATION` vector, including actuator activation, warm-start inputs, controls, applied forces, mocap, and engine-managed integration state, plus step/noise counters and force/error status. Restore only into an identically compiled model, experiment configuration (including metadata), and MuJoCo version. Load the model and reapply the exact configuration before restoring into a new session. Snapshots do not bundle MJCF/assets, configuration, viewer state, or the external controller's state; retain those separately. MuJoCo explains why full state and warm-start inputs matter in its [reproducibility documentation](https://mujoco.readthedocs.io/en/stable/computation/index.html#reproducibility). Cross-version/platform bitwise portability is not promised.
+The response includes `trace_hash`, `provenance`, and final state/guard results. The hash covers the frames only, not the session name or viewer, so two runs with the same start, commands and recording options give the same hash. A trace is suitable for visual replay and plots, not exact physics restoration. A browser renderer still needs the model's geometry/assets from the consuming project.
 
-`mujoco_get_provenance` returns `source_type="sim"`, the model source, SHA-256 of the compiled MJB model (not just the top-level XML text), engine/server versions, server Python source hash, configuration and configuration hash. Friction changes alter the model hash. The consuming project's strategy commit and parameter version are not inferred: supply them as metadata and retain them with your incident. Hashes identify content; they are not signed attestations or an append-only audit trail.
+For continuation, capture `mujoco_get_snapshot` while paused. It serializes the unrounded `mjSTATE_INTEGRATION` vector, including actuator activation, warm-start inputs, controls, applied forces, mocap, and engine-managed integration state, which bodies are asleep, plus step/noise counters and force/error status. Restore only into an identically compiled model, experiment configuration (including metadata), and MuJoCo version. Load the model and reapply the exact configuration before restoring into a new session; the `experiment` object from `mujoco_get_provenance` is that configuration. Store the snapshot unchanged: its `checksum` covers every field, and a snapshot that was altered or truncated is refused. Snapshots from server 0.2.0 carry no checksum and still restore. Snapshots do not bundle MJCF/assets, configuration, viewer state, or the external controller's state; retain those separately. MuJoCo explains why full state and warm-start inputs matter in its [reproducibility documentation](https://mujoco.readthedocs.io/en/stable/computation/index.html#reproducibility). Cross-version/platform bitwise portability is not promised.
+
+`mujoco_get_provenance` returns `source_type="sim"`, the model source, SHA-256 of the compiled MJB model (not just the top-level XML text), engine/server versions, hash of the server's Python source as it was when the server started, configuration and configuration hash. Friction changes alter the model hash. The consuming project's strategy commit and parameter version are not inferred: supply them as metadata and retain them with your incident. Hashes identify content; they are not signed attestations or an append-only audit trail.
 
 The caller owns durable storage. Save returned traces/snapshots and command decisions in its own schema, attach `trial_id`, outcome, retries, and parameter version there, and retain model/assets plus the lockfile. Aggregate force peaks across calls in the caller. Server sessions disappear when closed or when the process exits.
 
