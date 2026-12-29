@@ -60,13 +60,13 @@ The launcher automatically uses `mjpython` on macOS, as required by the [native 
 ## Install
 
 ```bash
-uv sync       # recommended: reproduce the tested environment from uv.lock
+uv sync       # recommended: reproduce the locked environment from uv.lock
 # Or install with pip in a Python environment:
 pip install .              # runtime
-pip install -e . && pip install --group dev   # development + tests (pip >= 25.1)
+pip install -e .            # editable, for development
 ```
 
-Requires Python >= 3.11 and MuJoCo >= 3.5; this checkout selects Python 3.12. Development tools are a standard dependency group, which `uv sync` installs by default. The MCP SDK is constrained to v1 because this server uses `FastMCP`; v2 has incompatible APIs.
+Requires Python >= 3.11 and MuJoCo >= 3.5; this checkout selects Python 3.12. The MCP SDK is constrained to v1 because this server uses `FastMCP`; v2 has incompatible APIs.
 
 ## Run
 
@@ -191,15 +191,3 @@ For stdio clients such as Claude Desktop, copy the `mujoco` entry from `projects
 - Tools run on worker threads: a long step in one session does not block others or the connection. Calls to the same session run in arrival order.
 - Divergence is checked every 1,000 steps and at the end of a call, and returned as an error with recovery guidance instead of NaN payloads.
 - State lives in server memory; run one server process per trusted consumer. stdio has no auth; streamable HTTP binds `127.0.0.1` — put a reverse proxy with auth in front before exposing it. HTTP requests are accepted only for loopback `Host` names; add `--allowed-host NAME` (repeatable) for each other name clients or the proxy use. This prevents DNS rebinding and is not authentication.
-
-## Tests
-
-```bash
-.venv/bin/python -m pytest
-# Opens actual native windows; requires a logged-in desktop:
-MUJOCO_MCP_TEST_VIEWER=1 .venv/bin/python -m pytest tests/test_viewer_integration.py
-```
-
-Covers every tool, error paths (unknown session/actuator/keyframe, wrong vector lengths, divergence, path allowlist), determinism, contact-force sanity, and an end-to-end stdio client session. Viewer checks cover shared state, real-time play/pause, window closure, session cleanup, and automatic pause on instability. The opt-in GUI integration test exercises the actual native window over MCP, including closing and reopening it.
-
-Experiment tests cover seeded noise, atomic configuration, geom/pair friction, actuator bias, mocap poses, full-state snapshot continuation, non-cancelling contact loads, force-stop latching, and bounded trace sampling. Both stdio and an isolated HTTP server are exercised. A 100-trial headless box-drop batch checks transport and physics plumbing; it is **not** evidence that an external connector model or recovery strategy has been validated.

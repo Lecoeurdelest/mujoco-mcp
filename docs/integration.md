@@ -136,7 +136,7 @@ For continuation, capture `mujoco_get_snapshot` while paused. It serializes the 
 
 The caller owns durable storage. Save returned traces/snapshots and command decisions in its own schema, attach `trial_id`, outcome, retries, and parameter version there, and retain model/assets plus the lockfile. Aggregate force peaks across calls in the caller. Server sessions disappear when closed or when the process exits.
 
-## Requirement boundary and verification
+## Requirement boundary
 
 | External project needs | This MCP supplies | Consuming project still owns |
 |---|---|---|
@@ -147,6 +147,6 @@ The caller owns durable storage. Save returned traces/snapshots and command deci
 | Evidence and learn loop | Model/config/code hashes and `sim` source label | Code commit, approval/audit, statistics and claims |
 | Physical validation | No hardware control or rig measurements | Rig adapter, calibration, physical safeguards and experiments |
 
-Run `make test` to exercise all tools, stdio/HTTP, stop latching, raw force signs, opposing/many contacts, atomic configuration, seed/noise/bias, and snapshot replay including contact warm starts and activation/mocap state. The integration suite also performs 100 headless box-drop trials over MCP. This verifies generic infrastructure only: it does not satisfy KaizenHand's 100-trial connector/contact-validation gate or demonstrate that a recovery strategy works. Those tests must run with the other project's model and controller.
+This server supplies generic infrastructure only: it does not satisfy KaizenHand's 100-trial connector/contact-validation gate or demonstrate that a recovery strategy works. That validation must run with the other project's model and controller.
 
-Use `make test-viewer` for the opt-in native-window check on a logged-in desktop. Do not expose this unauthenticated development server publicly; keep it loopback-only or add authentication and network controls outside this process. Model paths/XML must come from trusted callers.
+Do not expose this unauthenticated development server publicly; keep it loopback-only or add authentication and network controls outside this process. Model paths/XML must come from trusted callers.
