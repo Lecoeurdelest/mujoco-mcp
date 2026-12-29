@@ -110,7 +110,7 @@ Observation noise does not perturb physical state, `sensordata`, or force-guard 
 
 ## Force, torque and stopping
 
-`mujoco_get_wrench(session_id, body_name)` measures external rigid-geom contacts on the requested non-world body and all descendants. Internal contacts within that subtree are excluded. A flex that touches the subtree is an error, because its contact forces cannot be attributed; a guarded step that meets such a contact changes nothing. Flexes elsewhere in the scene do not matter. Sleeping bodies are measured as if awake. Unlike the 20-contact display summary, it considers every contact.
+`mujoco_get_wrench(session_id, body_name)` measures external rigid-geom contacts on the requested non-world body and all descendants. Internal contacts within that subtree are excluded. A flex that touches the subtree is an error, because its contact forces cannot be attributed; a guarded step that meets such a contact changes nothing. Flexes elsewhere in the scene do not matter. With IPC flex contact the engine does not list the contacts with fixed geoms, so a loaded flex right next to a measured fixed body counts as touching it. Sleeping bodies are measured as if awake. Unlike the 20-contact display summary, it considers every contact.
 
 - `force_xyz_N`: raw signed resultant force in world axes, N.
 - `torque_xyz_Nm`: raw resultant torque about the requested body's origin, in world axes, N·m; includes contact moments and moment arms.
