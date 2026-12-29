@@ -149,7 +149,7 @@ def model_info(session) -> dict:
         },
         "options": {
             "timestep": float(model.opt.timestep),
-            "gravity": rounded(model.opt.gravity, 6),
+            "gravity": finite(model.opt.gravity),
             "integrator": _enum_label(mujoco.mjtIntegrator, int(model.opt.integrator), "mjINT_"),
         },
         "joints": [
