@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
@@ -12,7 +13,7 @@ def parse(result):
 
 
 async def main() -> None:
-    params = StdioServerParameters(command="mujoco-mcp")
+    params = StdioServerParameters(command=sys.executable, args=["-m", "mujoco_mcp.server"])
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()

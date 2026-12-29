@@ -13,7 +13,7 @@ PROJECT_RUNNER ?= $(PROJECT_DIR)/run_demo.py
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install lock \
+.PHONY: help install lock stdio-config \
 	server server-http server-headless project-server project-demo http-client
 
 help:
@@ -21,6 +21,7 @@ help:
 		'Available targets:' \
 		'  make install       Install the project' \
 		'  make server        Start the MCP server over stdio' \
+		'  make stdio-config  Print the client configuration that launches this checkout over stdio' \
 		'  make server-http   Start HTTP server with the pendulum viewer' \
 		'  make server-headless Start HTTP MCP for external projects (no viewer/preloaded model)' \
 		'  make project-server Start HTTP server for PROJECT (default: mini_project)' \
@@ -36,7 +37,10 @@ lock:
 	$(UV) lock
 
 server:
-	$(SERVER)
+	@$(SERVER)
+
+stdio-config:
+	@printf '{\n  "mcpServers": {\n    "mujoco": {\n      "command": "%s",\n      "args": ["--viewer", "--sample", "pendulum"]\n    }\n  }\n}\n' '$(CURDIR)/start.sh'
 
 server-http:
 	$(SERVER) --transport streamable-http --host $(HOST) --port $(PORT) --viewer --sample pendulum
