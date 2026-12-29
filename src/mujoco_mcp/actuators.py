@@ -8,6 +8,7 @@ INPUT_LABELS = {"POS": "position", "VEL": "velocity", "FF": "feedforward"}
 IMPLIED_DYNAMICS = {"intvelocity": "integrator", "muscle": "muscle", "dcmotor": "dcmotor", "pid": "pid"}
 MAX_DISABLED_GROUP = 30
 DELAYS_ONLY_FIRST_INPUT = mujoco.mj_version() < 3_014_000
+CLAMPING_OFF = int(mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
 
 
 class Controls:
@@ -29,7 +30,7 @@ class Controls:
         self._index = {name: i for i, name in enumerate(self.names)}
         self._limited = model.actuator_ctrllimited.astype(bool)
         self._range = model.actuator_ctrlrange
-        self._clamps = not model.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_CLAMPCTRL)
+        self._options = model.opt
 
     @property
     def plain(self) -> bool:
@@ -47,7 +48,7 @@ class Controls:
         raise ValueError(unknown_name("actuator", name, self.names))
 
     def clamped(self, ctrl: np.ndarray) -> np.ndarray | None:
-        if not self._clamps or not ctrl.size:
+        if self._options.disableflags & CLAMPING_OFF or not ctrl.size:
             return None
         limits = self._range
         result = np.where(self._limited, np.clip(ctrl, limits[:, 0], limits[:, 1]), ctrl)

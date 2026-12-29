@@ -24,9 +24,11 @@ from .stepping import (
 
 SNAPSHOT_SCHEMA = 2
 METADATA_BYTES = 16384
-MODEL_HASH_FORMAT = "SHA-256 of the compiled model without asset paths"
+MODEL_HASH_FORMAT = "SHA-256 of the compiled model without asset paths and visual options"
 UNIT_NORM_TOLERANCE = 1e-3
-UNHASHED = re.compile(r"_.*|signature|n?paths|nbuffer|\w+_pathadr|tex_contenttypeadr")
+UNHASHED = re.compile(
+    r"_.*|signature|n?paths|nbuffer|\w+_pathadr|tex_contenttypeadr|vis|extent|center|meanmass|meansize"
+)
 
 
 class ExperimentConfig(BaseModel):

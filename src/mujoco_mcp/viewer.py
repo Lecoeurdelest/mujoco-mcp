@@ -1,5 +1,6 @@
 """A native MuJoCo viewer sharing the exact model/data used by MCP tools."""
 
+import copy
 import logging
 import threading
 import time
@@ -56,9 +57,10 @@ def _evaluate(model, data) -> None:
     attempt(lambda: refresh(model, data), data, warning_counts(data))
 
 
-def _follow_edits(model, data, before: np.ndarray, active: np.ndarray) -> None:
+def _follow_edits(model, data, before: np.ndarray, active: np.ndarray, options) -> None:
     renew_awake(model, data, before)
-    if not (np.array_equal(state_vector(model, data), before) and np.array_equal(data.eq_active, active)):
+    unchanged = np.array_equal(state_vector(model, data), before) and np.array_equal(data.eq_active, active)
+    if not unchanged or model.opt != options:
         _evaluate(model, data)
 
 
@@ -120,9 +122,10 @@ class ViewerController:
                 session.running = False
             self._session, self._handle = session, handle
             self._stop = threading.Event()
+            seen = session.data.xfrc_applied.copy(), session.data.eq_active.copy(), copy.copy(session.model.opt)
             self._thread = threading.Thread(
                 target=self._run,
-                args=(session, handle, self._stop, session.data.xfrc_applied.copy(), session.data.eq_active.copy()),
+                args=(session, handle, self._stop, *seen),
                 name=f"mujoco-viewer-{session.session_id}",
                 daemon=True,
             )
@@ -144,7 +147,7 @@ class ViewerController:
                 raise RuntimeError("The viewer window is still shutting down; try again shortly.")
         self._thread = self._handle = self._session = None
 
-    def _run(self, session, handle, stop, applied, active) -> None:
+    def _run(self, session, handle, stop, applied, active, options) -> None:
         model, data = session.model, session.data
         shown = applied
         previous = time.monotonic()
@@ -161,8 +164,9 @@ class ViewerController:
                         generation = session.run_generation
                         credit = 0.0
                         elapsed = 0.0
+                    timestep = float(model.opt.timestep)
+                    session.running = session.running and timestep > 0
                     if session.running:
-                        timestep = float(model.opt.timestep)
                         credit = min(credit + elapsed, max(MAX_LAG, timestep))
                         affordable = int(TICK_SECONDS / step_cost) if step_cost else 1
                         nsteps = min(int(credit / timestep), max(affordable, 1))
@@ -185,8 +189,8 @@ class ViewerController:
                     handle.sync()
                     data.xfrc_applied[:] += applied
                     shown = data.xfrc_applied.copy()
-                    _follow_edits(model, data, before, active)
-                    active = data.eq_active.copy()
+                    _follow_edits(model, data, before, active, options)
+                    active, options = data.eq_active.copy(), copy.copy(model.opt)
                 stop.wait(max(0.0, 1 / 60 - (time.monotonic() - tick)))
         except Exception as exc:
             with session.lock:
