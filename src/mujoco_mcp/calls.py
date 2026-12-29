@@ -1,14 +1,16 @@
+import asyncio
 import contextlib
 import difflib
 import functools
 import json
 import re
 import reprlib
-from weakref import WeakValueDictionary
+from dataclasses import dataclass, field
 
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.server import Settings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ConfigDict, ValidationError
 
@@ -24,11 +26,19 @@ UNION_BRANCH = re.compile(
     r"(list|dict|tuple|set|union|nullable|function|json|literal|constrained)[\[\-].*|float|int|str|bool"
 )
 
-_CALL_ORDER: WeakValueDictionary[str, anyio.Lock] = WeakValueDictionary()
 _echo = reprlib.Repr()
 _echo.maxstring = _echo.maxother = 60
 _echo.maxlist = _echo.maxdict = 3
 _echo.maxlevel = 2
+
+
+@dataclass
+class _Queue:
+    order: asyncio.Lock = field(default_factory=asyncio.Lock)
+    calls: int = 0
+
+
+_QUEUES: dict[str, _Queue] = {}
 
 
 @functools.cache
@@ -36,9 +46,21 @@ def _limiter() -> anyio.CapacityLimiter:
     return anyio.CapacityLimiter(max(40, session_limit() + 8))
 
 
+@contextlib.asynccontextmanager
+async def _turn(session_id: str):
+    queue = _QUEUES.setdefault(session_id, _Queue())
+    queue.calls += 1
+    try:
+        async with queue.order:
+            yield
+    finally:
+        queue.calls -= 1
+        if not queue.calls:
+            del _QUEUES[session_id]
+
+
 def is_busy(session_id: str) -> bool:
-    order = _CALL_ORDER.get(session_id)
-    return order is not None and order.locked()
+    return session_id in _QUEUES
 
 
 def clean_text(text: str) -> str:
@@ -126,6 +148,7 @@ def _explain(tool, error: ValidationError) -> str:
 
 class Server(FastMCP):
     def __init__(self, *args, **kwargs):
+        Settings.model_config["env_file"] = None
         super().__init__(*args, **kwargs)
         take_over_cancellation(self._mcp_server)
 
@@ -156,8 +179,7 @@ class Server(FastMCP):
             @functools.wraps(fn)
             async def handler(**kwargs) -> CallToolResult:
                 session_id = kwargs.get("session_id")
-                order = _CALL_ORDER.setdefault(session_id, anyio.Lock()) if session_id else contextlib.nullcontext()
-                async with order:
+                async with _turn(session_id) if session_id else contextlib.nullcontext():
                     return await anyio.to_thread.run_sync(lambda: _tool_result(fn(**kwargs)), limiter=_limiter())
 
             self.tool(name=fn.__name__, annotations=annotations, structured_output=False)(handler)
