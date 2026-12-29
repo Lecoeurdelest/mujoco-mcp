@@ -72,7 +72,7 @@ class SimSession:
         self.base_pair_friction = self.model.pair_friction.copy()
 
     def load(self, state: SimState) -> str | None:
-        return attempt(lambda: restore(self.model, self.data, state), self.data, 0)
+        return attempt(lambda: restore(self.model, self.data, state), self.data)
 
     def _back_up(self) -> None:
         if self._backup is None:

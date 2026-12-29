@@ -27,7 +27,7 @@ from .rollout import MAX_CANDIDATES, MAX_TOTAL_STEPS, rollout
 from .sessions import SessionRegistry, SimSession, check_session_id, session_limit
 from .stepping import (
     ENGINE_ERROR, Failure, NotMeasurable, SimState, advance, advice, attempt, capture, refresh, renew_awake,
-    set_time, state_vector, state_warning, warning_counts,
+    set_time, state_vector, state_warning,
 )
 from .viewer import ViewerController
 
@@ -220,7 +220,7 @@ def _apply_ctrl(session, ctrl) -> None:
 
 def _evaluate(session, subject: str) -> None:
     model, data = session.model, session.data
-    reason = attempt(lambda: refresh(model, data), data, warning_counts(data))
+    reason = attempt(lambda: refresh(model, data), data)
     if reason:
         raise ValueError(f"{subject} cannot be simulated ({reason}), so nothing was changed. {advice(model, reason)}")
     session.engine_warning = None
@@ -343,7 +343,7 @@ def mujoco_load_model(
             raise ValueError(f"The model's timestep is {model.opt.timestep}; it must be a finite number of seconds.")
         check_cancelled()
         session = SimSession(name, model, mujoco.MjData(model), source)
-        reason = attempt(lambda: refresh(model, session.data), session.data, 0)
+        reason = attempt(lambda: refresh(model, session.data), session.data)
         if reason and reason.startswith(ENGINE_ERROR):
             raise ValueError(f"Model start state cannot be simulated ({reason}). {advice(model, reason)}")
         session.engine_warning = state_warning(model, reason)
@@ -413,7 +413,7 @@ def mujoco_reset(
             reason = session.load(session.experiment_start)
         else:
             mujoco.mj_resetData(model, data)
-            reason = attempt(lambda: refresh(model, data), data, 0)
+            reason = attempt(lambda: refresh(model, data), data)
         session.engine_warning = state_warning(model, reason)
         session.steps_taken = session.state_revision = 0
         session.running = session.guard_triggered = False

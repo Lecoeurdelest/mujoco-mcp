@@ -177,18 +177,14 @@ def awake_view(model, data, view=None):
         return data
     view = mujoco.MjData(model) if view is None else view
     _load_awake(model, view, state_vector(model, data))
-    reason = attempt(lambda: refresh(model, view), view, 0)
+    reason = attempt(lambda: refresh(model, view), view)
     if reason:
         raise ValueError(f"The contacts of sleeping bodies cannot be evaluated ({reason}). {advice(model, reason)}")
     return view
 
 
-def warning_counts(data) -> np.ndarray:
-    return data.warning.number.copy()
-
-
-def instability(data, warnings_before, checked) -> str | None:
-    raised = np.flatnonzero(warning_counts(data) > warnings_before)
+def _instability(data, checked) -> str | None:
+    raised = np.flatnonzero(data.warning.number)
     if raised.size:
         return ", ".join(
             mujoco.mjtWarning(int(i)).name.removeprefix("mjWARN_").lower() for i in raised
@@ -199,7 +195,8 @@ def instability(data, warnings_before, checked) -> str | None:
     return None
 
 
-def attempt(action: Callable[[], None], data, warnings_before, checked=EVALUATED) -> str | None:
+def attempt(action: Callable[[], None], data, checked=EVALUATED) -> str | None:
+    data.warning.number[:] = 0
     try:
         action()
     except NotMeasurable:
@@ -208,7 +205,7 @@ def attempt(action: Callable[[], None], data, warnings_before, checked=EVALUATED
         return str(exc)
     except Exception as exc:
         return f"{ENGINE_ERROR}: {exc}"
-    return instability(data, warnings_before, checked)
+    return _instability(data, checked)
 
 
 def advice(model, reason: str) -> str:
@@ -234,15 +231,14 @@ def state_warning(model, reason: str | None) -> str | None:
 def locate_failure(model, start: SimState, count: int, poll: Callable[[], None]) -> Failure:
     data = mujoco.MjData(model)
     time, held = float(start.vector[0]), None
-    reason = attempt(lambda: restore(model, data, start), data, 0)
+    reason = attempt(lambda: restore(model, data, start), data)
     if reason:
         return Failure(reason, 0, time)
-    warnings = warning_counts(data)
     for index in range(count + 1):
         poll()
         current, time = capture(model, data), float(data.time)
         advance_one, checked = (refresh, EVALUATED) if index == count else (mujoco.mj_step, STEPPED)
-        reason = attempt(lambda: advance_one(model, data), data, warnings, checked)
+        reason = attempt(lambda: advance_one(model, data), data, checked)
         if reason:
             return Failure(reason, index, time, max(index - 1, 0), held)
         held = current
@@ -250,7 +246,6 @@ def locate_failure(model, start: SimState, count: int, poll: Callable[[], None])
 
 
 def advance(model, data, nsteps: int, poll: Callable[[], None] = check_cancelled) -> Failure | None:
-    warnings = warning_counts(data)
     largest = 1 if model.opt.disableflags & NO_AUTORESET else MAX_CHUNK
     executed, chunk, previous = 0, 1, None
     while True:
@@ -259,9 +254,9 @@ def advance(model, data, nsteps: int, poll: Callable[[], None] = check_cancelled
         final = executed + count == nsteps
         start = capture(model, data)
         began = perf_counter()
-        reason = attempt(lambda: mujoco.mj_step(model, data, nstep=count), data, warnings, STEPPED)
+        reason = attempt(lambda: mujoco.mj_step(model, data, nstep=count), data, STEPPED)
         if final and not reason:
-            reason = attempt(lambda: refresh(model, data), data, warnings)
+            reason = attempt(lambda: refresh(model, data), data)
         if reason:
             failure = locate_failure(model, start, count, poll)
             if failure.state is None and previous is not None:

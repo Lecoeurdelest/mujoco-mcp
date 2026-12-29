@@ -11,7 +11,7 @@ import numpy as np
 from .display import WINDOWS, has_window_system, offscreen_backend
 from .folders import leave_unusable_folder
 from .sessions import SimSession
-from .stepping import attempt, refresh, renew_awake, state_vector, state_warning, warning_counts
+from .stepping import attempt, refresh, renew_awake, state_vector, state_warning
 
 OPEN_SECONDS = 20.0
 CLOSE_SECONDS = 5.0
@@ -56,7 +56,7 @@ def _launch(session: SimSession):
 
 def _evaluate(session) -> None:
     model, data = session.model, session.data
-    reason = attempt(lambda: refresh(model, data), data, warning_counts(data))
+    reason = attempt(lambda: refresh(model, data), data)
     session.engine_warning = state_warning(model, reason)
 
 

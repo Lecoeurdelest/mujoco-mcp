@@ -230,7 +230,7 @@ def configure(session, config: ExperimentConfig) -> list[str]:
     previous = m.geom_friction.copy(), m.pair_friction.copy()
     m.geom_friction[:], m.pair_friction[:] = friction, pair_friction
     try:
-        reason = attempt(lambda: refresh(m, candidate), candidate, 0)
+        reason = attempt(lambda: refresh(m, candidate), candidate)
         if reason:
             raise ValueError(f"Configured initial state is unstable ({reason}). {advice(m, reason)}")
         notes = friction_notes(m, names, config.geom_friction, config.pair_friction)
