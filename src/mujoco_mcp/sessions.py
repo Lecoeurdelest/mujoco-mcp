@@ -6,10 +6,12 @@ from dataclasses import dataclass, field
 
 import mujoco
 import numpy as np
+from pydantic import BaseModel
 
 from .actuators import Controls
+from .cancellation import check_cancelled
 from .names import Names
-from .stepping import SimState, attempt, capture, restore
+from .stepping import SimState, attempt, restore
 
 MAX_SESSIONS_VARIABLE = "MUJOCO_MCP_MAX_SESSIONS"
 DEFAULT_MAX_SESSIONS = 16
@@ -52,6 +54,7 @@ class SimSession:
     run_generation: int = 0
     guard_triggered: bool = False
     state_revision: int = 0
+    config: BaseModel | None = None
     experiment: dict = field(default_factory=dict)
     experiment_start: SimState | None = None
     names: Names = field(init=False)
@@ -59,6 +62,7 @@ class SimSession:
     ctrl_bias: np.ndarray = field(init=False)
     base_friction: np.ndarray = field(init=False)
     base_pair_friction: np.ndarray = field(init=False)
+    _backup: "mujoco.MjData | None" = field(init=False, default=None)
 
     def __post_init__(self):
         self.names = Names(self.model)
@@ -70,14 +74,28 @@ class SimSession:
     def load(self, state: SimState) -> str | None:
         return attempt(lambda: restore(self.model, self.data, state), self.data, 0)
 
+    def _back_up(self) -> None:
+        if self._backup is None:
+            self._backup = mujoco.MjData(self.model)
+        mujoco.mj_copyData(self._backup, self.model, self.data)
+
+    @contextmanager
+    def unchanged_data(self):
+        self._back_up()
+        try:
+            yield
+        finally:
+            mujoco.mj_copyData(self.data, self.model, self._backup)
+
     @contextmanager
     def transaction(self):
-        state = capture(self.model, self.data)
+        self._back_up()
         status = {name: getattr(self, name) for name in STATUS_FIELDS}
         try:
             yield
+            check_cancelled()
         except BaseException:
-            self.load(state)
+            mujoco.mj_copyData(self.data, self.model, self._backup)
             for name, value in status.items():
                 setattr(self, name, value)
             raise

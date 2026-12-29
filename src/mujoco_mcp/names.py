@@ -1,20 +1,6 @@
 import difflib
 
-import mujoco
-
-KINDS = {
-    "body": ("BODY", "nbody"),
-    "joint": ("JOINT", "njnt"),
-    "geom": ("GEOM", "ngeom"),
-    "site": ("SITE", "nsite"),
-    "camera": ("CAMERA", "ncam"),
-    "actuator": ("ACTUATOR", "nu"),
-    "sensor": ("SENSOR", "nsensor"),
-    "tendon": ("TENDON", "ntendon"),
-    "flex": ("FLEX", "nflex"),
-    "pair": ("PAIR", "npair"),
-    "key": ("KEY", "nkey"),
-}
+FIELDS = {"joint": "jnt", "camera": "cam"}
 LABELS = {"key": "keyframe", "pair": "contact pair"}
 MAX_LISTED = 20
 
@@ -38,19 +24,18 @@ class Names:
 
     def _table(self, kind: str) -> tuple[list[str], dict[str, int]]:
         if kind not in self._tables:
-            objtype, field = KINDS[kind]
-            count = getattr(self._model, field)
-            if kind == "actuator":
-                count = getattr(self._model, "nactuator", count)
-            objtype = getattr(mujoco.mjtObj, f"mjOBJ_{objtype}")
-            names = [mujoco.mj_id2name(self._model, objtype, i) or "" for i in range(count)]
-            taken = set(names)
+            text = self._model.names
+            starts = getattr(self._model, f"name_{FIELDS.get(kind, kind)}adr").tolist()
+            names = [text[start : text.index(b"\0", start)].decode("utf-8", "replace") for start in starts]
+            taken, used = set(names), set()
             for i, name in enumerate(names):
-                if not name:
-                    name = f"{kind}{i}"
+                if not name or name in used:
+                    name = name or f"{kind}{i}"
                     while name in taken:
                         name += "_"
+                    taken.add(name)
                     names[i] = name
+                used.add(name)
             self._tables[kind] = names, {name: i for i, name in enumerate(names)}
         return self._tables[kind]
 

@@ -3,6 +3,8 @@ import numpy as np
 
 from .names import Names, unknown_name
 
+INPUT_LABELS = {"POS": "position", "VEL": "velocity", "FF": "feedforward"}
+
 
 class Controls:
     def __init__(self, model, names: Names):
@@ -12,9 +14,14 @@ class Controls:
         self.actuators = actuators
         self.spans = [(int(first[i]), int(count[i])) for i in range(len(actuators))]
         self.names = [""] * model.nu
+        taken = set(actuators)
         for name, (start, size) in zip(actuators, self.spans):
             for k in range(size):
-                self.names[start + k] = name if size == 1 else f"{name}[{k}]"
+                label = name if size == 1 else f"{name}[{k}]"
+                while size > 1 and label in taken:
+                    label += "_"
+                taken.add(label)
+                self.names[start + k] = label
         self._index = {name: i for i, name in enumerate(self.names)}
         self._limited = model.actuator_ctrllimited.astype(bool)
         self._range = model.actuator_ctrlrange
@@ -74,6 +81,40 @@ def _kind(model, i: int) -> str:
     return "general"
 
 
+def _inputs(model, i: int, kind: str, size: int) -> list[str]:
+    if kind == "orientation":
+        return [f"quat_{axis}" for axis in "wxyz"] if size == 4 else [f"rotvec_{axis}" for axis in "xyz"]
+    if kind not in ("pid", "dcmotor", "general"):
+        return []
+    members = getattr(getattr(mujoco, "mjtCtrlInput", None), "__members__", {})
+    if kind == "dcmotor" and not members:
+        return [("voltage", "position", "velocity")[int(model.actuator_gainprm[i][8])]]
+    spec = int(model.actuator_ctrlspec[i]) if members else 0
+    listed = [member.removeprefix("mjINPUT_") for member, bit in members.items() if spec & int(bit)]
+    return [INPUT_LABELS.get(member, member.lower()) for member in listed if member != "NONE"]
+
+
+def _gains(model, i: int, kind: str, inputs: list[str]) -> dict:
+    gains, biases = model.actuator_gainprm[i], model.actuator_biasprm[i]
+    if kind in ("position", "intvelocity", "orientation"):
+        values = {"kp": gains[0], "kv": -biases[2]}
+    elif kind == "pid":
+        values = {"kp": -biases[1], "kv": -biases[2], "ki": gains[0]}
+    elif kind == "dcmotor":
+        values = {"motorconst": gains[1], "resistance": gains[0]}
+        if inputs != ["voltage"]:
+            values.update(kp=gains[4], ki=gains[5], kd=gains[6])
+    elif kind == "velocity":
+        values = {"kv": gains[0]}
+    elif kind == "damper":
+        values = {"kv": -gains[2]}
+    elif kind in ("motor", "adhesion", "general"):
+        values = {"gain": gains[0]}
+    else:
+        values = {}
+    return {name: float(value) + 0.0 for name, value in values.items()}
+
+
 def _target(model, names: Names, i: int) -> dict:
     T = mujoco.mjtTrn
     kind = int(model.actuator_trntype[i])
@@ -114,23 +155,16 @@ def describe(model, names: Names, controls: Controls) -> list[dict]:
             for k in range(start, start + size)
         ]
         kind = _kind(model, i)
-        gains, biases = model.actuator_gainprm[i], model.actuator_biasprm[i]
+        inputs = _inputs(model, i, kind, size)
+        meanings = [{"input": label} for label in inputs] if len(inputs) == size else [{}] * size
         item = {"name": name, "type": kind, **_target(model, names, i)}
         if size == 1:
-            item["ctrlrange"] = ranges[0]
+            item.update(**meanings[0], ctrlrange=ranges[0])
         else:
             item["ctrl_inputs"] = [
-                {"name": controls.names[start + k], "ctrlrange": ranges[k]} for k in range(size)
+                {"name": controls.names[start + k], **meanings[k], "ctrlrange": ranges[k]} for k in range(size)
             ]
-        item["gear"] = _gear(model, i)
-        if kind in ("position", "intvelocity"):
-            item.update(kp=float(gains[0]), kv=float(-biases[2]) + 0.0)
-        elif kind == "velocity":
-            item["kv"] = float(gains[0])
-        elif kind == "damper":
-            item["kv"] = float(-gains[2]) + 0.0
-        elif kind in ("motor", "adhesion", "general"):
-            item["gain"] = float(gains[0])
+        item.update(gear=_gear(model, i), **_gains(model, i, kind, inputs))
         if model.actuator_forcelimited[i]:
             item["forcerange"] = np.round(model.actuator_forcerange[i], 6).tolist()
         out.append(item)

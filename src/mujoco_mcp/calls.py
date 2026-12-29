@@ -7,12 +7,12 @@ import reprlib
 from weakref import WeakValueDictionary
 
 import anyio
-from anyio.lowlevel import checkpoint_if_cancelled
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ConfigDict, ValidationError
 
+from .cancellation import request_scope, take_over_cancellation
 from .sessions import session_limit
 
 MAX_MESSAGE = 2000
@@ -125,7 +125,16 @@ def _explain(tool, error: ValidationError) -> str:
 
 
 class Server(FastMCP):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        take_over_cancellation(self._mcp_server)
+
     async def call_tool(self, name, arguments):
+        with request_scope(self._mcp_server):
+            return await self._run_tool(name, arguments)
+        raise ToolError(f"{name} was cancelled before it finished, so it changed nothing.")
+
+    async def _run_tool(self, name, arguments):
         path = _surrogate_path(arguments)
         if path is not None:
             raise ToolError(f"Argument {path or name} contains half of a surrogate pair; send valid Unicode text.")
@@ -149,9 +158,7 @@ class Server(FastMCP):
                 session_id = kwargs.get("session_id")
                 order = _CALL_ORDER.setdefault(session_id, anyio.Lock()) if session_id else contextlib.nullcontext()
                 async with order:
-                    result = await anyio.to_thread.run_sync(lambda: _tool_result(fn(**kwargs)), limiter=_limiter())
-                await checkpoint_if_cancelled()
-                return result
+                    return await anyio.to_thread.run_sync(lambda: _tool_result(fn(**kwargs)), limiter=_limiter())
 
             self.tool(name=fn.__name__, annotations=annotations, structured_output=False)(handler)
             self._reject_unknown_arguments(fn.__name__)

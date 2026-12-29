@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import mujoco
 import numpy as np
 
-from .stepping import advance, check_cancelled
+from .cancellation import check_cancelled
+from .stepping import advance
 
 MAX_CANDIDATES = 256
 MAX_TOTAL_STEPS = 500_000

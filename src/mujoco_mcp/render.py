@@ -1,15 +1,17 @@
 import struct
 import threading
 import zlib
+from contextlib import nullcontext
 
 import mujoco
 import numpy as np
 
-from .display import has_window_system, offscreen_backend
-from .framing import FreeCamera
+from .display import WINDOWS, has_window_system, offscreen_backend
+from .framing import FreeCamera, Lens
 from .stepping import awake_view
 
 ARROW_FRACTION = 0.4
+DRAWN_ARROW_LENGTH = 0.5
 SPARE_GEOMS = 10_000
 _RENDER_LOCK = threading.Lock()
 
@@ -41,28 +43,24 @@ def _scene(model, data, option, view) -> tuple["mujoco.MjvScene", int]:
         size *= 2
 
 
-def _largest_contact(model, data) -> tuple[float, np.ndarray | None]:
-    force, largest, where = np.zeros(6), 0.0, None
+def _arrow_scale(model, data, lens: Lens) -> tuple[float, float]:
+    force, sizes = np.zeros(6), np.zeros(data.ncon)
     for index in range(data.ncon):
         mujoco.mj_contactForce(model, data, index, force)
-        size = float(np.linalg.norm(force[:3]))
-        if np.isfinite(size) and size > largest:
-            largest, where = size, data.contact.pos[index].copy()
-    return largest, where
-
-
-def _arrow_scale(model, data, scene) -> tuple[float, float]:
-    largest, where = _largest_contact(model, data)
-    if where is None:
+        sizes[index] = np.linalg.norm(force[:3])
+    loaded = np.isfinite(sizes) & (sizes > 0)
+    if not loaded.any():
         return 0.0, 0.0
-    eye = scene.camera[0]
-    depth = max(float((where - eye.pos) @ eye.forward), eye.frustum_near)
-    half_height = eye.frustum_top * (1.0 if eye.orthographic else depth / eye.frustum_near)
-    scale = float(ARROW_FRACTION * half_height / largest)
-    return (scale, largest) if np.isfinite(scale) else (0.0, largest)
+    sizes = sizes[loaded]
+    inside, depth, half_height = lens.measure(data.contact.pos[loaded])
+    for shown in (inside, depth > lens.near):
+        if shown.any():
+            scale = float(ARROW_FRACTION * (half_height[shown] / sizes[shown]).min())
+            return (scale if np.isfinite(scale) else 0.0), float(sizes.max())
+    return 0.0, float(sizes.max())
 
 
-def _draw(model, data, option, view, width: int, height: int, max_geom: int) -> np.ndarray:
+def _draw(model, data, option, view, width: int, height: int, max_geom: int, aim) -> np.ndarray:
     try:
         with _RENDER_LOCK:
             backend = offscreen_backend()
@@ -70,8 +68,10 @@ def _draw(model, data, option, view, width: int, height: int, max_geom: int) -> 
                 raise ValueError("rendering is disabled by MUJOCO_GL")
             if backend == "glfw" and not has_window_system():
                 raise ValueError("this server has no display, and no headless backend is loaded")
-            with mujoco.Renderer(model, height=height, width=width, max_geom=max_geom) as renderer:
+            alone = WINDOWS.exclusive() if backend == "glfw" else nullcontext()
+            with alone, mujoco.Renderer(model, height=height, width=width, max_geom=max_geom) as renderer:
                 renderer.update_scene(data, camera=view, scene_option=option)
+                aim(renderer.scene)
                 return renderer.render()
     except Exception as exc:
         raise ValueError(
@@ -84,12 +84,9 @@ def _draw(model, data, option, view, width: int, height: int, max_geom: int) -> 
 def render(model, data, names, camera, width: int, height: int, show_contacts: bool) -> tuple[bytes, dict]:
     option = mujoco.MjvOption()
     details = {}
-    if isinstance(camera, FreeCamera):
-        out_of_view = camera.follow(model, data, names, option)
+    free = isinstance(camera, FreeCamera)
+    if free:
         view = camera.view
-        details["view"] = camera.describe()
-        if out_of_view:
-            details["out_of_view"] = out_of_view
     else:
         view = mujoco.MjvCamera()
         view.type, view.fixedcamid = mujoco.mjtCamera.mjCAMERA_FIXED, camera
@@ -102,10 +99,17 @@ def render(model, data, names, camera, width: int, height: int, show_contacts: b
     try:
         buffer.offwidth, buffer.offheight = max(original[0], width), max(original[1], height)
         scene, max_geom = _scene(model, data, option, view)
+        if free:
+            out_of_view = camera.follow(model, data, names, option, scene, width / height)
+            details["view"] = camera.describe()
+            if out_of_view:
+                details["out_of_view"] = out_of_view
         if show_contacts:
-            scale, largest = _arrow_scale(model, data, scene)
-            mapping.force = scale * model.stat.meanmass
+            lens = camera.lens if free else Lens(scene, width / height)
+            scale, largest = _arrow_scale(model, data, lens)
+            mapping.force = scale / DRAWN_ARROW_LENGTH * model.stat.meanmass
             details["contact_forces"] = {"count": int(data.ncon), "largest_N": largest, "arrow_m_per_N": scale}
-        return encode_png(_draw(model, data, option, view, width, height, max_geom)), details
+        aim = camera.apply if free else lambda scene: None
+        return encode_png(_draw(model, data, option, view, width, height, max_geom, aim)), details
     finally:
         buffer.offwidth, buffer.offheight, mapping.force = original
