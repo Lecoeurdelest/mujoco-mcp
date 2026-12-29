@@ -11,7 +11,7 @@ import numpy as np
 from .display import WINDOWS, has_window_system, offscreen_backend
 from .folders import leave_read_only_folder
 from .sessions import SimSession
-from .stepping import attempt, refresh, renew_awake, state_vector, warning_counts
+from .stepping import attempt, refresh, renew_awake, state_vector, state_warning, warning_counts
 
 OPEN_SECONDS = 20.0
 CLOSE_SECONDS = 5.0
@@ -54,15 +54,18 @@ def _launch(session: SimSession):
     return outcome[0]
 
 
-def _evaluate(model, data) -> None:
-    attempt(lambda: refresh(model, data), data, warning_counts(data))
+def _evaluate(session) -> None:
+    model, data = session.model, session.data
+    reason = attempt(lambda: refresh(model, data), data, warning_counts(data))
+    session.engine_warning = state_warning(model, reason)
 
 
-def _follow_edits(model, data, before: np.ndarray, active: np.ndarray, options) -> None:
+def _follow_edits(session, before: np.ndarray, active: np.ndarray, options) -> None:
+    model, data = session.model, session.data
     renew_awake(model, data, before)
     unchanged = np.array_equal(state_vector(model, data), before) and np.array_equal(data.eq_active, active)
     if not unchanged or model.opt != options:
-        _evaluate(model, data)
+        _evaluate(session)
 
 
 class ViewerController:
@@ -191,7 +194,7 @@ class ViewerController:
                     handle.sync()
                     data.xfrc_applied[:] += applied
                     shown = data.xfrc_applied.copy()
-                    _follow_edits(model, data, before, active, options)
+                    _follow_edits(session, before, active, options)
                     active, options = data.eq_active.copy(), copy.copy(model.opt)
                 stop.wait(max(0.0, 1 / 60 - (time.monotonic() - tick)))
         except Exception as exc:
@@ -207,4 +210,4 @@ class ViewerController:
                     session.running = False
                     if np.array_equal(data.xfrc_applied, shown) and not np.array_equal(shown, applied):
                         data.xfrc_applied[:] = applied
-                        _evaluate(model, data)
+                        _evaluate(session)
