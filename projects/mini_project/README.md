@@ -23,4 +23,4 @@ The arm visits the red target markers and returns to the first marker. Every com
 
 The server should remain paused while this demo uses deterministic `mujoco_step` calls. The script leaves the window and final state open after it finishes.
 
-The demo looks for the session that holds `mini_arm.xml`. If the server has none, for example because it was started with another model, the demo loads the arm into a session of its own, without a window, and closes it at the end. It never drives a session that holds another model.
+The demo looks for the session that shows `mini_arm.xml` in the viewer window. If there is none, for example because the server was started with another model or without a viewer, the demo loads the arm into a session of its own, without a window, and closes it at the end. It never drives any other session.

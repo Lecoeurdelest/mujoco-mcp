@@ -5,9 +5,9 @@ Start the server first, from the repository root:
 Then run, also from the repository root:
   .venv/bin/python projects/mini_project/run_demo.py
 
-The demo drives the session that shows this arm. On a server without one it
-loads the arm into a session of its own and closes it at the end; other
-sessions are never touched.
+The demo drives the session that shows this arm in the viewer window. On a
+server without one it loads the arm into a session of its own and closes it at
+the end; other sessions are never touched.
 """
 
 import argparse
@@ -23,6 +23,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 MODEL = Path(__file__).resolve().with_name("mini_arm.xml")
 L1, L2 = 0.45, 0.35
+CONNECT_SECONDS = 15
 
 
 async def call(client: ClientSession, name: str, **arguments) -> dict:
@@ -75,17 +76,18 @@ async def drive(client: ClientSession, sid: str) -> None:
 async def main(url: str) -> None:
     async with streamable_http_client(url) as (read, write, _):
         async with ClientSession(read, write) as client:
-            info = await client.initialize()
+            async with asyncio.timeout(CONNECT_SECONDS):
+                info = await client.initialize()
             tools = (await client.list_tools()).tools
             print(f"connected to {info.serverInfo.name}; {len(tools)} MCP tools")
 
             sessions = (await call(client, "mujoco_list_sessions"))["sessions"]
-            shown = [s["session_id"] for s in sessions if s["source"] == str(MODEL)]
+            shown = [s["session_id"] for s in sessions if s["viewer_open"] and s["source"] == str(MODEL)]
             if shown:
                 await drive(client, shown[0])
                 print("done; the session keeps its final state. Press Ctrl+C in the server terminal to stop it.")
                 return
-            print("no session shows this arm, so the demo loads its own; there is no window for it")
+            print("no window shows this arm, so the demo loads its own session, without a window")
             sid = (await call(client, "mujoco_load_model", xml_string=MODEL.read_text()))["session_id"]
             try:
                 await drive(client, sid)
@@ -105,7 +107,7 @@ if __name__ == "__main__":
             error = error.exceptions[0]
         if isinstance(error, RuntimeError):
             sys.exit(str(error))
-        if not isinstance(error, (httpx.HTTPError, httpx.InvalidURL, McpError)):
+        if not isinstance(error, (httpx.HTTPError, httpx.InvalidURL, McpError, TimeoutError)):
             raise
         reason = next(iter(str(error).splitlines()), type(error).__name__)
         sys.exit(f"No MCP server answers at {url} ({reason}). Start it first with: make project-server")

@@ -9,11 +9,14 @@ import httpx
 from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
+CONNECT_SECONDS = 15
+
 
 async def main(url: str) -> None:
     async with streamable_http_client(url) as (read, write, _):
         async with ClientSession(read, write) as client:
-            info = await client.initialize()
+            async with asyncio.timeout(CONNECT_SECONDS):
+                info = await client.initialize()
             print("Connected:", info.serverInfo.name, info.serverInfo.version)
             tools = (await client.list_tools()).tools
             print("Tools:", ", ".join(tool.name for tool in tools))
@@ -32,7 +35,7 @@ if __name__ == "__main__":
     except Exception as error:
         while isinstance(error, ExceptionGroup):
             error = error.exceptions[0]
-        if not isinstance(error, (httpx.HTTPError, httpx.InvalidURL, McpError)):
+        if not isinstance(error, (httpx.HTTPError, httpx.InvalidURL, McpError, TimeoutError)):
             raise
         reason = next(iter(str(error).splitlines()), type(error).__name__)
         sys.exit(f"No MCP server answers at {url} ({reason}). Start one first, e.g. make server-headless")
