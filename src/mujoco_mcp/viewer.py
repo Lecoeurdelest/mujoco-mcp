@@ -5,9 +5,49 @@ import threading
 import time
 from collections.abc import Callable
 
+from .display import has_window_system, offscreen_backend
 from .sessions import SimSession
+from .stepping import refresh
+
+OPEN_SECONDS = 20.0
+CLOSE_SECONDS = 5.0
+TICK_SECONDS = 0.05
+MAX_LAG = 0.1
 
 logger = logging.getLogger(__name__)
+
+
+def _launch(session: SimSession):
+    # Import lazily so the headless server never initializes GLFW.
+    import mujoco.viewer
+
+    lock, finished = threading.Lock(), threading.Event()
+    outcome: list = []
+    abandoned = False
+
+    def launch():
+        try:
+            result = mujoco.viewer.launch_passive(session.model, session.data)
+        except Exception as exc:
+            result = exc
+        with lock:
+            outcome.append(result)
+            if abandoned and not isinstance(result, Exception):
+                result.close()
+        finished.set()
+
+    threading.Thread(target=launch, name="mujoco-viewer-launch", daemon=True).start()
+    finished.wait(OPEN_SECONDS)
+    with lock:
+        if not outcome:
+            abandoned = True
+            raise ValueError(
+                f"The viewer window did not finish opening within {OPEN_SECONDS:.0f} s; "
+                "it may have been closed while it was loading. Try mujoco_open_viewer again."
+            )
+    if isinstance(outcome[0], Exception):
+        raise outcome[0]
+    return outcome[0]
 
 
 class ViewerController:
@@ -34,26 +74,37 @@ class ViewerController:
                     f"Viewer is displaying '{self._session.session_id}'. "
                     "Call mujoco_close_viewer for that session before opening another."
                 )
-            # Import lazily so the headless server never initializes GLFW.
-            import mujoco.viewer
-
+            if offscreen_backend() == "osmesa":
+                raise ValueError(
+                    "MUJOCO_GL=osmesa renders images only and cannot show a window. "
+                    "Restart the server without it, or use mujoco_render."
+                )
+            if not has_window_system():
+                raise ValueError(
+                    "No display is available to this server. Use mujoco_render to see the scene, "
+                    "or start the server on a machine with a desktop session."
+                )
             with session.lock:
+                warmstart = session.data.qacc_warmstart.copy()
                 deadline = time.monotonic() + 3
-                while True:
-                    try:
-                        handle = mujoco.viewer.launch_passive(session.model, session.data)
-                        break
-                    except RuntimeError as exc:
-                        # close() requests native teardown asynchronously. Wait
-                        # for mjpython to finish releasing the previous window.
-                        if "another MuJoCo viewer is already open" in str(exc) and time.monotonic() < deadline:
-                            time.sleep(0.01)
-                            continue
-                        raise ValueError(
-                            f"Cannot open MuJoCo viewer: {exc}. "
-                            "On macOS, launch the server with ./start.sh or "
-                            "mjpython -m mujoco_mcp.server."
-                        ) from exc
+                try:
+                    while True:
+                        try:
+                            handle = _launch(session)
+                            break
+                        except RuntimeError as exc:
+                            # close() requests native teardown asynchronously. Wait
+                            # for mjpython to finish releasing the previous window.
+                            if "another MuJoCo viewer is already open" in str(exc) and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                                continue
+                            raise ValueError(
+                                f"Cannot open MuJoCo viewer: {exc}. "
+                                "On macOS, launch the server with ./start.sh or "
+                                "mjpython -m mujoco_mcp.server."
+                            ) from exc
+                finally:
+                    session.data.qacc_warmstart[:] = warmstart
                 session.viewer_open = True
                 session.running = False
             self._session = session
@@ -74,7 +125,7 @@ class ViewerController:
                 return
             self._stop.set()
             if self._thread is not None:
-                self._thread.join(timeout=5)
+                self._thread.join(timeout=CLOSE_SECONDS)
                 if self._thread.is_alive():
                     raise RuntimeError("Viewer is still shutting down; retry closing it shortly.")
             self._thread = None
@@ -82,13 +133,13 @@ class ViewerController:
 
     def _run(self, session, handle, stop) -> None:
         previous = time.monotonic()
-        credit = 0.0
+        credit = step_cost = 0.0
         generation = -1
         try:
             while not stop.is_set() and handle.is_running():
                 tick = time.monotonic()
                 # Bound catch-up work if the machine or another tool was busy.
-                elapsed = min(tick - previous, 0.1)
+                elapsed = min(tick - previous, MAX_LAG)
                 previous = tick
                 with session.lock:
                     if session.run_generation != generation:
@@ -96,16 +147,19 @@ class ViewerController:
                         credit = 0.0
                         elapsed = 0.0
                     if session.running:
-                        credit += elapsed
                         timestep = float(session.model.opt.timestep)
-                        nsteps = min(int(credit / timestep), 1000)
+                        credit = min(credit + elapsed, max(MAX_LAG, timestep))
+                        affordable = int(TICK_SECONDS / step_cost) if step_cost else 1
+                        nsteps = min(int(credit / timestep), max(affordable, 1))
                         if nsteps:
+                            began = time.monotonic()
                             try:
                                 self._advance(session, nsteps)
                             except Exception as exc:
                                 session.running = False
                                 session.runtime_error = str(exc)
                                 logger.exception("Paused unstable session %s", session.session_id)
+                            step_cost = (time.monotonic() - began) / nsteps
                             credit = max(0.0, credit - nsteps * timestep)
                     else:
                         credit = 0.0
@@ -123,3 +177,7 @@ class ViewerController:
                 with session.lock:
                     session.viewer_open = False
                     session.running = False
+                    # A mouse drag leaves its last force in xfrc_applied.
+                    if session.data.xfrc_applied.any():
+                        session.data.xfrc_applied[:] = 0
+                        refresh(session.model, session.data)

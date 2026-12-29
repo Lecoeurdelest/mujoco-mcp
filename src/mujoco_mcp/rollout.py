@@ -1,36 +1,59 @@
 import os
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import mujoco
 import numpy as np
 
-from .stepping import advance
+from .stepping import advance, check_cancelled
 
 MAX_CANDIDATES = 256
 MAX_TOTAL_STEPS = 500_000
+POLL_SECONDS = 0.05
+
+
+class _Stopped(Exception):
+    pass
 
 
 def rollout(model, data, candidates: list[list[np.ndarray]], hold_steps: int, summarize: Callable) -> list[dict]:
     local = threading.local()
+    stop = threading.Event()
 
-    def run(indexed) -> dict:
-        index, segments = indexed
-        if not hasattr(local, "data"):
-            local.data = mujoco.MjData(model)
-        d = local.data
+    def poll():
+        if stop.is_set():
+            raise _Stopped
+
+    def run(index: int, segments: list[np.ndarray]) -> dict:
+        poll()
+        d = getattr(local, "data", None)
+        d = mujoco.MjData(model) if d is None else d
+        local.data = None
         mujoco.mj_copyData(d, model, data)
-        executed, reason = 0, None
+        executed = 0
         for ctrl in segments:
             d.ctrl[:] = ctrl
-            steps, reason = advance(model, d, hold_steps)
-            executed += steps
-            if reason:
-                break
-        result = {"index": index, "executed_steps": executed, "diverged": reason}
-        return result if reason else {**result, **summarize(d)}
+            failure = advance(model, d, hold_steps, poll)
+            if failure:
+                return {"index": index, "executed_steps": executed + failure.step,
+                        "diverged": failure.reason, "diverged_at": failure.time}
+            executed += hold_steps
+        summary = summarize(d)
+        local.data = d
+        return {"index": index, "executed_steps": executed, "diverged": None, **summary}
 
     workers = min(len(candidates), os.cpu_count() or 1)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="mujoco-rollout") as pool:
-        return list(pool.map(run, enumerate(candidates)))
+        futures = [pool.submit(run, i, segments) for i, segments in enumerate(candidates)]
+        try:
+            pending = futures
+            while pending:
+                check_cancelled()
+                done, pending = wait(pending, timeout=POLL_SECONDS)
+                for future in done:
+                    future.result()
+        except BaseException:
+            stop.set()
+            raise
+        return [future.result() for future in futures]
