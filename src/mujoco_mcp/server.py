@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import sys
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
@@ -24,7 +25,8 @@ from .framing import FreeCamera
 from .rollout import MAX_CANDIDATES, MAX_TOTAL_STEPS, rollout
 from .sessions import SessionRegistry, SimSession, check_session_id, session_limit
 from .stepping import (
-    ENGINE_ERROR, Failure, SimState, advance, advice, attempt, capture, refresh, warning_counts,
+    ENGINE_ERROR, Failure, NotMeasurable, SimState, advance, advice, attempt, capture, refresh, renew_awake,
+    set_time, state_vector, warning_counts,
 )
 from .viewer import ViewerController
 
@@ -232,6 +234,14 @@ def _play(session, nsteps: int) -> None:
 VIEWER = ViewerController(_play)
 
 
+@contextmanager
+def _guard_advice():
+    try:
+        yield
+    except NotMeasurable as exc:
+        raise ValueError(f"{exc} Nothing was changed: use mujoco_step, or guard a body that no flex touches.") from exc
+
+
 def _check_reply_size(size: int, items: str, remedy: str) -> None:
     if size > MAX_REPLY_VALUES:
         raise ValueError(
@@ -273,6 +283,8 @@ def mujoco_load_model(
     """
     with REGISTRY.reserve(session_id) as name:
         model, source = _compile(sample, file_path, xml_string)
+        if not np.isfinite(model.opt.timestep):
+            raise ValueError(f"The model's timestep is {model.opt.timestep}; it must be a finite number of seconds.")
         check_cancelled()
         session = SimSession(name, model, mujoco.MjData(model), source)
         reason = attempt(lambda: refresh(model, session.data), session.data, 0)
@@ -434,6 +446,7 @@ def mujoco_set_state(
     session = REGISTRY.get(session_id)
     with session.lock, session.transaction():
         model, data = session.model, session.data
+        before = state_vector(model, data)
         for name, values, count in (("qpos", qpos, "nq"), ("qvel", qvel, "nv")):
             if values is None:
                 continue
@@ -447,7 +460,8 @@ def mujoco_set_state(
         if time is not None:
             if not np.isfinite(time):
                 raise ValueError("time must be finite")
-            data.time = float(time)
+            set_time(model, data, float(time))
+        renew_awake(model, data, before)
         _evaluate(session, "This state")
         session.state_revision += 1
         return P.state_payload(session, None, precision)
@@ -622,7 +636,7 @@ def mujoco_step_guarded(
             listed += contacts
             _check_reply_size(frames * fixed + listed, f"{frames} frames", shorten)
 
-        with session.transaction():
+        with _guard_advice(), session.transaction():
             if ctrl is not None:
                 _apply_ctrl(session, ctrl)
             _evaluate(session, "This state")
