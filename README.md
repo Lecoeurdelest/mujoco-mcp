@@ -1,6 +1,6 @@
 # mujoco-mcp
 
-MCP server that lets clients load, inspect, and control MuJoCo models, with an optional native interactive window. Multiple independent named sessions, compact JSON responses, deterministic stepping, and real-time viewer playback. Supports stdio and Streamable HTTP. Headless use requires no display or GPU.
+MCP server that lets clients load, inspect, and control MuJoCo models, with an optional native interactive window. Multiple independent named sessions, structured and compact JSON responses, offscreen images, parallel what-if rollouts, deterministic stepping, and real-time viewer playback. Supports stdio and Streamable HTTP. Headless use requires no display or GPU.
 
 ## Use from another project (including KaizenHand)
 
@@ -60,13 +60,13 @@ The launcher automatically uses `mjpython` on macOS, as required by the [native 
 ## Install
 
 ```bash
-uv sync --extra dev       # recommended: reproduce the tested environment from uv.lock
+uv sync       # recommended: reproduce the tested environment from uv.lock
 # Or install with pip in a Python environment:
 pip install .              # runtime
-pip install -e ".[dev]"    # development + tests
+pip install -e . && pip install --group dev   # development + tests (pip >= 25.1)
 ```
 
-Requires Python >= 3.10; this checkout selects Python 3.12. Dependencies: `mujoco`, `mcp`, `numpy`. The MCP SDK is constrained to v1 because this server uses `FastMCP`; v2 has incompatible APIs.
+Requires Python >= 3.11 and MuJoCo >= 3.5; this checkout selects Python 3.12. Development tools are a standard dependency group, which `uv sync` installs by default. The MCP SDK is constrained to v1 because this server uses `FastMCP`; v2 has incompatible APIs.
 
 ## Run
 
@@ -87,6 +87,8 @@ mujoco-mcp --transport streamable-http --port 8000  # HTTP, binds 127.0.0.1
 | `mujoco_step` | Advance physics, optionally setting ctrl first | `session_id`, `nsteps` (1–100000), `ctrl`, `include`, `precision` |
 | `mujoco_get_state` | Read state without stepping | `session_id`, `include`, `precision` |
 | `mujoco_set_state` | Overwrite qpos / qvel / ctrl / time, then `mj_forward` | `session_id`, `qpos`, `qvel`, `ctrl`, `time` |
+| `mujoco_rollout` | Simulate up to 256 control sequences in parallel from the current state; session unchanged | `session_id`, `candidates`, `hold_steps`, `include` |
+| `mujoco_render` | PNG image of the scene; no viewer or display needed | `session_id`, `camera` or `azimuth`/`elevation`/`distance`/`lookat`, `width`, `height`, `show_contacts` |
 | `mujoco_list_sessions` | Enumerate active sessions | — |
 | `mujoco_close_session` | Free a session | `session_id` |
 | `mujoco_open_viewer` | Display a session in a native MuJoCo window | `session_id` |
@@ -101,11 +103,12 @@ mujoco-mcp --transport streamable-http --port 8000  # HTTP, binds 127.0.0.1
 
 Conventions:
 
-- Responses are compact JSON strings. `ctrl` follows actuator order. For `qpos`/`qvel`, use joint types and `qpos_adr`/`dof_adr` from `mujoco_model_info`: free and ball joints occupy multiple entries.
+- Each result carries the same payload twice: `structuredContent` (an object, no parsing needed) and a compact JSON text block. `mujoco_render` adds an image block. `ctrl` follows actuator order. For `qpos`/`qvel`, use joint types and `qpos_adr`/`dof_adr` from `mujoco_model_info`: free and ball joints occupy multiple entries.
 - `ctrl` is either a full vector in actuator order or `{actuator_name: value}` for a subset; it persists on the session until changed.
 - `include` selects state blocks: `qpos`, `qvel`, `ctrl`, `sensors` (the default four), `sensors_raw` (without configured observation noise), `bodies` (world-frame pos/quat), `contacts` (geom pairs, penetration depth, normal force; capped at 20). Wrench/guard calculations use all contacts, not this display cap.
 - `precision` (default 5) rounds state views. Guarded traces use 9 decimals for state; wrench values and snapshots are unrounded. Use snapshots for exact continuation, not rounded `get_state` results.
 - Batch physics into one call: `nsteps=500` is 1 s at the default 0.002 timestep. Avoid step-per-call loops.
+- To choose between controls, use `mujoco_rollout` rather than snapshot/step/restore loops. A candidate is a list of ctrl segments, each held for `hold_steps`; its result equals one `mujoco_step(nsteps=hold_steps)` per segment. Diverged candidates are reported individually. Rollouts have no force guard and a total budget of 500,000 steps.
 - Pause real-time playback before calling `mujoco_step`. Its returned sensors/body poses are recomputed at the final state. Use `mujoco_set_running(running=true, ctrl=...)` to update controls during playback.
 - Force limits apply only during `mujoco_step_guarded`, not ordinary stepping/playback. Once tripped, the stop blocks every stepping path until reset (including experiment reconfiguration) or restoration of a pre-stop snapshot. Detection is at physics-step boundaries and does not guarantee zero overshoot or physical-robot safety.
 
@@ -156,12 +159,21 @@ Errors come back with `isError=true` and an actionable message (valid session id
 - MuJoCo Menagerie: `git clone https://github.com/google-deepmind/mujoco_menagerie`, then `file_path=".../mujoco_menagerie/franka_emika_panda/scene.xml"`.
 - `xml_string`: for models generated on the fly by the agent.
 
+## Rendering
+
+`mujoco_render` draws offscreen. macOS and Windows need no setup. On Linux the server selects EGL, then OSMesa, whichever library is installed; set `MUJOCO_GL` to override. If neither exists, only this tool fails, with an install hint:
+
+```bash
+sudo apt-get install -y libegl1 libegl-mesa0
+```
+
 ## Configuration
 
 | Env var | Default | Effect |
 |---|---|---|
 | `MUJOCO_MCP_MAX_SESSIONS` | 16 | Max concurrent sessions |
-| `MUJOCO_MCP_MODEL_ROOTS` | unset (any path) | Colon-separated allowlist of directories `file_path` may load from |
+| `MUJOCO_MCP_MODEL_ROOTS` | unset (any path) | Allowlist of directories `file_path` may load from, separated by `:` (`;` on Windows). It does not restrict includes or assets referenced inside MJCF |
+| `MUJOCO_GL` | auto on Linux | Offscreen rendering backend: `egl`, `osmesa` or `glfw` |
 
 ## Claude Code / Claude Desktop
 
@@ -176,8 +188,9 @@ For stdio clients such as Claude Desktop, copy the `mujoco` entry from `projects
 ## Notes
 
 - Deterministic manual stepping: same model + same reset + same ctrl/step sequence reproduces the trajectory. Real-time playback uses wall-clock scheduling and is not a deterministic control interface.
-- Divergence (non-finite state) is detected after stepping and returned as an error with recovery guidance instead of NaN payloads.
-- State lives in server memory; run one server process per trusted consumer. stdio has no auth; streamable HTTP binds `127.0.0.1` — put a reverse proxy with auth in front before exposing it.
+- Tools run on worker threads: a long step in one session does not block others or the connection. Calls to the same session run in arrival order.
+- Divergence is checked every 1,000 steps and at the end of a call, and returned as an error with recovery guidance instead of NaN payloads.
+- State lives in server memory; run one server process per trusted consumer. stdio has no auth; streamable HTTP binds `127.0.0.1` — put a reverse proxy with auth in front before exposing it. HTTP requests are accepted only for loopback `Host` names; add `--allowed-host NAME` (repeatable) for each other name clients or the proxy use. This prevents DNS rebinding and is not authentication.
 
 ## Tests
 

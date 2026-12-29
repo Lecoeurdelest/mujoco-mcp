@@ -33,7 +33,7 @@ help:
 		'  make http-client   Check the running HTTP MCP server'
 
 install:
-	$(UV) sync --extra dev
+	$(UV) sync
 
 lock:
 	$(UV) lock

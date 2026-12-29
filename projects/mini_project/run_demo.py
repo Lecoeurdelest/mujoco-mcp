@@ -38,18 +38,12 @@ async def move_to(client: ClientSession, sid: str, target: tuple[float, float]) 
     goal = inverse_kinematics(*target)
     last = {}
     for _ in range(180):
-        last = await call(client, "mujoco_get_state", session_id=sid)
-        q = last["qpos"]
-        v = last["qvel"]
-        # The model's position actuators accept desired joint angles. The
-        # client still reads the live state through MCP before each command.
-        ctrl = list(goal)
         last = await call(
             client,
             "mujoco_step",
             session_id=sid,
             nsteps=10,
-            ctrl=ctrl,
+            ctrl=list(goal),
             include=["qpos", "qvel", "sensors", "bodies"],
             precision=4,
         )

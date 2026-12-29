@@ -1,7 +1,5 @@
 """Generic physics contracts consumed by external control/experiment projects."""
 
-import json
-
 import mujoco
 import numpy as np
 import pytest
@@ -11,7 +9,7 @@ from mujoco_mcp import server as S
 
 
 def call(fn, *args, **kwargs):
-    return json.loads(fn(*args, **kwargs))
+    return fn(*args, **kwargs)
 
 
 def load(sample="pendulum", **kwargs):

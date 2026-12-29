@@ -11,7 +11,7 @@ make install
 make server-headless PORT=8001
 ```
 
-Use `http://127.0.0.1:8001/mcp` with a Streamable HTTP MCP client. This URL is not a REST API or dashboard, and localhost is reachable only on the server machine. The headless target starts no viewer and loads no model. Multiple independent sessions are supported; they are shared between clients of the same server, not private per connection. Give each experiment runner its own session, and serialize control calls within that session.
+Use `http://127.0.0.1:8001/mcp` with a Streamable HTTP MCP client. This URL is not a REST API or dashboard, and localhost is reachable only on the server machine. The headless target starts no viewer and loads no model. Multiple independent sessions are supported; they are shared between clients of the same server, not private per connection. Give each experiment runner its own session, and serialize control calls within that session. Sessions advance concurrently; calls to the same session are executed in arrival order.
 
 For stdio, launch `/absolute/path/to/mujoco-mcp/.venv/bin/python -m mujoco_mcp.server`; the client owns that server's lifetime. Use `start.sh` instead if you need the native viewer on macOS. The server controls its own MuJoCo instance/window, not a previously opened standalone DMG app.
 
@@ -19,7 +19,6 @@ Here is a runnable HTTP client for the bundled contact model. Run it in the chec
 
 ```python
 import asyncio
-import json
 
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
@@ -34,7 +33,7 @@ async def main():
                 result = await client.call_tool(name, arguments)
                 if result.isError:
                     raise RuntimeError(result.content[0].text)
-                return json.loads(result.content[0].text)
+                return result.structuredContent
 
             model = await call("mujoco_load_model", sample="box_drop")
             # For your model, replace sample= with file_path="/absolute/path/to/scene.xml".
@@ -71,6 +70,8 @@ asyncio.run(main())
 ```
 
 For an actuated model, pass `ctrl=[...]` in model actuator order or `ctrl={"actuator_name": value}`. `mujoco_model_info` supplies actuator ranges, joint state addresses, sensor names, geom/contact-pair names, and mocap bodies. Define stable names in the MJCF for anything you want to configure by name.
+
+To compare candidate commands, send them together with `mujoco_rollout`: it simulates them in parallel from the current state and leaves the session untouched. It applies no force limit, so execute the selected command through `mujoco_step_guarded` when contact matters. `mujoco_render` returns a PNG of the current state for visual checks or incident records.
 
 ## Reproducible conditions
 

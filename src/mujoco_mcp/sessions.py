@@ -69,6 +69,7 @@ class SessionRegistry:
                     "Close an unused session with mujoco_close_session, or raise MUJOCO_MCP_MAX_SESSIONS."
                 )
             session = SimSession(session_id=session_id, model=model, data=mujoco.MjData(model), source=source)
+            mujoco.mj_forward(model, session.data)
             self._sessions[session_id] = session
             return session
 

@@ -20,7 +20,8 @@ pytestmark = pytest.mark.skipif(
 async def test_native_viewer_over_stdio():
     launcher = Path(__file__).resolve().parents[1] / "start.sh"
     params = StdioServerParameters(
-        command=str(launcher), args=["--viewer", "--sample", "pendulum"], cwd=gettempdir()
+        command=str(launcher), args=["--viewer", "--sample", "pendulum"], cwd=gettempdir(),
+        env=dict(os.environ),
     )
     with anyio.fail_after(30):
         async with stdio_client(params) as (read, write):

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 
@@ -22,6 +23,8 @@ EXPECTED_TOOLS = {
     "mujoco_get_provenance",
     "mujoco_get_snapshot",
     "mujoco_restore_snapshot",
+    "mujoco_rollout",
+    "mujoco_render",
 }
 
 
@@ -37,6 +40,7 @@ async def test_stdio_end_to_end():
             res = await session.call_tool("mujoco_load_model", {"sample": "pendulum"})
             assert not res.isError
             model = json.loads(res.content[0].text)
+            assert res.structuredContent == model
             sid = model["session_id"]
             assert model["actuators"] == ["hinge_motor"]
 
@@ -95,3 +99,24 @@ async def test_external_client_experiment_snapshot_and_100_seeded_trials():
                 assert not trial["guard_triggered"]
                 assert trial["provenance"]["experiment"]["seed"] == seed
             await call("mujoco_close_session", session_id=sid)
+
+
+async def test_sessions_run_concurrently_and_calls_within_one_keep_order():
+    params = StdioServerParameters(command=sys.executable, args=["-m", "mujoco_mcp.server"])
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            for sid in ("busy", "idle"):
+                await session.call_tool("mujoco_load_model", {"sample": "box_drop", "session_id": sid})
+            finished = []
+
+            async def step(sid, nsteps):
+                result = await session.call_tool("mujoco_step", {"session_id": sid, "nsteps": nsteps})
+                finished.append((sid, json.loads(result.content[0].text)["steps_taken"]))
+
+            busy = [asyncio.create_task(step("busy", n)) for n in (100000, 1, 2, 3)]
+            await asyncio.sleep(0)
+            await step("idle", 1)
+            assert finished == [("idle", 1)]
+            await asyncio.gather(*busy)
+            assert finished[1:] == [("busy", n) for n in (100000, 100001, 100003, 100006)]
