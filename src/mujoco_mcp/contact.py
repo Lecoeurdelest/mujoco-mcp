@@ -7,7 +7,7 @@ from .cancellation import check_cancelled
 from .flexes import UnlistedContacts, flex_bodies
 from .names import Names
 from .stepping import (
-    STEPPED, Failure, NotMeasurable, attempt, awake_view, can_sleep, capture, refresh, sleeping, warning_counts,
+    STEPPED, Failure, NotMeasurable, attempt, awake_view, can_sleep, capture, refresh, sleeping,
 )
 
 NOTHING = np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3))
@@ -154,7 +154,6 @@ def guarded_step(model, data, nsteps: int, load: ContactLoad, force_limit: float
     No further physical motion is commanded after a tripped guard.
     """
     stages = RungeKuttaStages(model) if model.opt.integrator == mujoco.mjtIntegrator.mjINT_RK4 else None
-    warnings = warning_counts(data)
     wrench = load.measure(data)
     peak = wrench["force_N"]
     during, executed = 0.0, 0
@@ -180,11 +179,11 @@ def guarded_step(model, data, nsteps: int, load: ContactLoad, force_limit: float
         check_cancelled()
         before = capture(model, data)
         time = float(before.vector[0])
-        reason = attempt(step, data, warnings, STEPPED)
+        reason = attempt(step, data, STEPPED)
         if reason:
             failure = Failure(reason, executed, time, max(executed - 1, 0), earlier)
             break
-        reason = attempt(evaluate, data, warnings)
+        reason = attempt(evaluate, data)
         if reason:
             failure = Failure(reason, executed + 1, time + model.opt.timestep, executed, before)
             break
