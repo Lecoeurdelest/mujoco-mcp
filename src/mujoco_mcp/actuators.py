@@ -13,6 +13,10 @@ UNDEFINED_INPUTS = (
     "With a delay, this MuJoCo version feeds the inputs after the first an undefined value, not their ctrl, "
     "so this actuator can miss its target: remove the delay or use MuJoCo 3.14 or later."
 )
+CAPPED_TRAVEL = (
+    "On this MuJoCo version imax caps the integral of the velocity setpoint, not of the error, "
+    "so the motor turns only that far."
+)
 
 
 class Controls:
@@ -149,8 +153,8 @@ def _disabled(model, i: int) -> bool:
     )
 
 
-def _servo_limits(ki: float, imax: float, slewmax: float) -> dict:
-    return {**({"imax": imax} if ki and imax else {}), **({"slewmax": slewmax} if slewmax else {})}
+def _limits(**values: float) -> dict:
+    return {name: value for name, value in values.items() if value}
 
 
 def _gains(model, i: int, kind: str, inputs: list[str]) -> dict:
@@ -160,11 +164,13 @@ def _gains(model, i: int, kind: str, inputs: list[str]) -> dict:
     if kind in ("position", "intvelocity", "orientation"):
         values = {"kp": gains[0], "kv": -biases[2]}
     elif kind == "pid":
-        values = {"kp": -biases[1], "kv": -biases[2], "ki": gains[0], **_servo_limits(gains[0], states[0], states[1])}
+        limits = _limits(imax=states[0] if gains[0] else 0, slewmax=states[1])
+        values = {"kp": -biases[1], "kv": -biases[2], "ki": gains[0], **limits}
     elif kind == "dcmotor":
-        values = {"motorconst": gains[1], "resistance": gains[0]}
+        values = {"motorconst": gains[1], "resistance": gains[0], **_limits(slewmax=states[7])}
         if inputs != ["voltage"]:
-            values.update(kp=gains[4], ki=gains[5], kd=gains[6], **_servo_limits(gains[5], states[8], states[7]))
+            limits = _limits(imax=states[8] if gains[5] else 0, vmax=gains[7])
+            values.update(kp=gains[4], ki=gains[5], kd=gains[6], **limits)
     elif kind == "velocity":
         values = {"kv": gains[0]}
     elif kind == "damper":
@@ -242,6 +248,8 @@ def describe(model, names: Names, controls: Controls) -> list[dict]:
         if int(model.actuator_trntype[i]) not in WITHOUT_GEAR:
             item["gear"] = _gear(model, i)
         item.update(**_gains(model, i, kind, inputs), **_dynamics(model, i, kind))
+        if inputs == ["velocity"] and "imax" in item:
+            item["note"] = CAPPED_TRAVEL
         if model.actuator_forcelimited[i]:
             item["forcerange"] = finite(model.actuator_forcerange[i])
         out.append(item)
