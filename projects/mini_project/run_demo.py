@@ -21,7 +21,7 @@ import httpx
 from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 
-MODEL = Path(__file__).resolve().with_name("mini_arm.xml")
+MODEL = Path(__file__).resolve().with_name("mini_arm.xml").resolve()
 L1, L2 = 0.45, 0.35
 CONNECT_SECONDS = 15
 

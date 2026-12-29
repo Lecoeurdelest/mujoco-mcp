@@ -96,10 +96,24 @@ def _samples() -> list[str]:
     return sorted(p.stem for p in SAMPLES_DIR.glob("*.xml"))
 
 
+def _link_steps(link: Path) -> list[Path]:
+    steps = [link]
+    while link.is_symlink():
+        target = link.parent / os.readlink(link)
+        link = target.parent.resolve() / target.name
+        if link in steps:
+            break
+        steps.append(link)
+    return steps
+
+
 def _model_paths(file_path: str) -> list[Path]:
     typed = typed_path(file_path)
-    path, given = typed.resolve(), Path(os.path.normpath(typed.absolute()))
-    paths = [given, path] if given != path and given.resolve() == path else [path]
+    path, link = typed.resolve(), typed.parent.resolve() / typed.name
+    given = Path(os.path.normpath(typed.absolute()))
+    if given.parent.resolve() != link.parent:
+        given = link
+    paths = list(dict.fromkeys([given, path, *_link_steps(link)]))
     roots = os.environ.get("MUJOCO_MCP_MODEL_ROOTS")
     if roots:
         allowed = [typed_path(r).resolve() for r in roots.split(os.pathsep) if r]
@@ -126,6 +140,11 @@ def _load_text(text: str) -> "mujoco.MjModel":
     return mujoco.MjModel.from_xml_path(name, {name: text.encode()})
 
 
+def _finds_textures(model) -> bool:
+    kept_outside = [first for first, data in zip(model.tex_pathadr, model.tex_adr) if data < 0 <= first]
+    return all(os.path.isfile(os.fsdecode(model.paths[first:].split(b"\0", 1)[0])) for first in kept_outside)
+
+
 def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
     given = [x for x in (sample, file_path, xml_string) if x]
     if len(given) != 1:
@@ -133,36 +152,44 @@ def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
             "Provide exactly one of sample, file_path, xml_string. "
             f"Bundled samples: {', '.join(_samples())}."
         )
-    loader, hint, reasons = mujoco.MjModel.from_xml_path, "", []
+    loader, hint, reasons, incomplete = mujoco.MjModel.from_xml_path, "", [], None
     if sample:
         path = SAMPLES_DIR / f"{sample}.xml"
         if not path.is_file():
             raise ValueError(f"Unknown sample '{sample}'. Available: {', '.join(_samples())}.")
-        places = [(str(path), f"sample:{sample}")]
+        places = [(str(path), f"sample:{sample}", path.parent)]
     elif file_path:
         paths = _model_paths(file_path)
-        places = [(str(path), clean_text(str(path))) for path in paths]
-        if any(path.suffix.lower() == ".mjb" for path in paths):
+        places = [(str(path), clean_text(str(path)), path.parent) for path in paths]
+        if any(path.suffix.lower() == ".mjb" for path in (Path(file_path), *paths)):
             loader = mujoco.MjModel.from_binary_path
             hint = (
                 f". An .mjb file loads only in the MuJoCo version that wrote it, and this server runs "
                 f"{mujoco.__version__}: load the MJCF .xml instead, or compile the file again."
             )
     else:
-        loader, places = _load_text, [(xml_string, "xml_string")]
+        loader, places = _load_text, [(xml_string, "xml_string", typed_path("").absolute())]
     mujoco.mj_setCacheCapacity(mujoco.mj_getCache(), 0)
-    for argument, source in places:
+    for argument, source, _ in places:
         try:
-            return _restore_adhesion(loader(argument)), source
+            model = _restore_adhesion(loader(argument))
         except Exception as exc:
             reason = str(exc).strip()
-        if MISSING_FILE not in reason:
-            reasons = [reason]
-            break
-        if reason not in reasons:
-            reasons.append(reason)
-    listed = "; next to the link's target: ".join(reasons)
-    raise ValueError(f"Model load failed: {listed}{hint}")
+            if MISSING_FILE not in reason:
+                reasons = [reason]
+                break
+            if reason not in reasons:
+                reasons.append(reason)
+            continue
+        if _finds_textures(model):
+            return model, source
+        incomplete = incomplete or (model, source)
+    if incomplete:
+        return incomplete
+    if MISSING_FILE in reasons[0]:
+        folders = dict.fromkeys(str(folder) for _, _, folder in places)
+        hint = f" (relative names are resolved from {', then from '.join(folders)}){hint}"
+    raise ValueError(f"Model load failed: {'; '.join(reasons)}{hint}")
 
 
 def _ctrl_values(session, ctrl, current=None) -> np.ndarray:
