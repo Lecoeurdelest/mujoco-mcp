@@ -66,7 +66,7 @@ pip install .              # runtime
 pip install -e .            # editable, for development
 ```
 
-Requires Python >= 3.11 and MuJoCo >= 3.10; this checkout selects Python 3.12. Older engines print warnings to stdout, where stdio clients expect only protocol messages. The MCP SDK is constrained to v1 because this server uses `FastMCP`; v2 has incompatible APIs.
+Requires Python >= 3.11 and MuJoCo >= 3.10; this checkout selects Python 3.12. The MCP SDK is constrained to v1 because this server uses `FastMCP`; v2 has incompatible APIs.
 
 ## Run
 
@@ -79,7 +79,7 @@ uv run mujoco-mcp --transport streamable-http --port 8000  # HTTP, binds 127.0.0
 ./start.sh --transport streamable-http --viewer --play     # HTTP + playing pendulum
 ```
 
-`--host`, `--port` and `--allowed-host` apply to HTTP only; without `--transport streamable-http` the server refuses them instead of ignoring them.
+`--host`, `--port` and `--allowed-host` apply to HTTP only; without `--transport streamable-http` the server refuses them instead of ignoring them. Over stdio, stdout carries protocol messages only: the log and whatever the engine or its window prints go to stderr.
 
 ## Tools
 

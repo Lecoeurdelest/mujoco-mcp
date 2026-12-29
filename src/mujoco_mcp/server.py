@@ -961,11 +961,13 @@ def main() -> None:
     )
     transport.stop_on_interrupt()
     code = 1
+    stdio = args.transport == "stdio"
     try:
+        messages = transport.claim_stdout() if stdio else None
         if args.sample or args.model or args.viewer:
             _preload(args)
-        if args.transport == "stdio":
-            transport.run_stdio(mcp)
+        if stdio:
+            transport.run_stdio(mcp, messages)
         else:
             transport.run_http(mcp, args.host, args.port, args.allowed_host or [])
         code = 0

@@ -8,7 +8,7 @@ import sys
 import threading
 from argparse import ArgumentTypeError
 from collections.abc import Callable
-from io import TextIOWrapper
+from io import BufferedWriter, TextIOWrapper
 
 import anyio
 import uvicorn
@@ -66,14 +66,23 @@ class _HttpServer(uvicorn.Server):
         deadline.start()
 
 
-async def _serve_stdio(server) -> None:
+def claim_stdout() -> BufferedWriter:
+    if sys.stderr is None:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
+    messages = os.fdopen(os.dup(1), "wb")
+    os.dup2(2, 1)
+    return messages
+
+
+async def _serve_stdio(server, messages: BufferedWriter) -> None:
     stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
-    async with stdio_server(stdin=stdin) as (incoming, outgoing):
+    stdout = anyio.wrap_file(TextIOWrapper(messages, encoding="utf-8"))
+    async with stdio_server(stdin=stdin, stdout=stdout) as (incoming, outgoing):
         await server.run(incoming, outgoing, server.create_initialization_options())
 
 
-def run_stdio(mcp) -> None:
-    anyio.run(_serve_stdio, mcp._mcp_server)
+def run_stdio(mcp, messages: BufferedWriter) -> None:
+    anyio.run(_serve_stdio, mcp._mcp_server, messages)
 
 
 def run_http(mcp, host: str, port: int, allowed_hosts: list[str]) -> None:
