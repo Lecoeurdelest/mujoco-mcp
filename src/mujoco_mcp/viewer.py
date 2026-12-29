@@ -9,7 +9,7 @@ import numpy as np
 
 from .display import WINDOWS, has_window_system, offscreen_backend
 from .sessions import SimSession
-from .stepping import refresh
+from .stepping import attempt, refresh, renew_awake, state_vector, warning_counts
 
 OPEN_SECONDS = 20.0
 CLOSE_SECONDS = 5.0
@@ -50,6 +50,16 @@ def _launch(session: SimSession):
     if isinstance(outcome[0], Exception):
         raise outcome[0]
     return outcome[0]
+
+
+def _evaluate(model, data) -> None:
+    attempt(lambda: refresh(model, data), data, warning_counts(data))
+
+
+def _follow_edits(model, data, before: np.ndarray, active: np.ndarray) -> None:
+    renew_awake(model, data, before)
+    if not (np.array_equal(state_vector(model, data), before) and np.array_equal(data.eq_active, active)):
+        _evaluate(model, data)
 
 
 class ViewerController:
@@ -112,7 +122,7 @@ class ViewerController:
             self._stop = threading.Event()
             self._thread = threading.Thread(
                 target=self._run,
-                args=(session, handle, self._stop, session.data.xfrc_applied.copy()),
+                args=(session, handle, self._stop, session.data.xfrc_applied.copy(), session.data.eq_active.copy()),
                 name=f"mujoco-viewer-{session.session_id}",
                 daemon=True,
             )
@@ -134,8 +144,8 @@ class ViewerController:
                 raise RuntimeError("The viewer window is still shutting down; try again shortly.")
         self._thread = self._handle = self._session = None
 
-    def _run(self, session, handle, stop, applied) -> None:
-        data = session.data
+    def _run(self, session, handle, stop, applied, active) -> None:
+        model, data = session.model, session.data
         shown = applied
         previous = time.monotonic()
         credit = step_cost = 0.0
@@ -152,7 +162,7 @@ class ViewerController:
                         credit = 0.0
                         elapsed = 0.0
                     if session.running:
-                        timestep = float(session.model.opt.timestep)
+                        timestep = float(model.opt.timestep)
                         credit = min(credit + elapsed, max(MAX_LAG, timestep))
                         affordable = int(TICK_SECONDS / step_cost) if step_cost else 1
                         nsteps = min(int(credit / timestep), max(affordable, 1))
@@ -170,11 +180,13 @@ class ViewerController:
                         credit = 0.0
                     if not np.array_equal(data.xfrc_applied, shown):
                         applied = data.xfrc_applied.copy()
+                    before = state_vector(model, data)
                     data.xfrc_applied[:] = 0
-                    # MuJoCo does not touch shared model/data outside sync.
                     handle.sync()
                     data.xfrc_applied[:] += applied
                     shown = data.xfrc_applied.copy()
+                    _follow_edits(model, data, before, active)
+                    active = data.eq_active.copy()
                 stop.wait(max(0.0, 1 / 60 - (time.monotonic() - tick)))
         except Exception as exc:
             with session.lock:
@@ -189,4 +201,4 @@ class ViewerController:
                     session.running = False
                     if np.array_equal(data.xfrc_applied, shown) and not np.array_equal(shown, applied):
                         data.xfrc_applied[:] = applied
-                        refresh(session.model, data)
+                        _evaluate(model, data)

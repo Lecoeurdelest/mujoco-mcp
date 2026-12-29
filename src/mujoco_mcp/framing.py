@@ -38,6 +38,15 @@ def _site_boxes(model) -> np.ndarray:
     )
 
 
+def _site_poses(model, data, scene) -> tuple[np.ndarray, np.ndarray]:
+    positions, rotations = data.site_xpos.copy(), data.site_xmat.copy()
+    if np.any(model.site_type == mujoco.mjtGeom.mjGEOM_MESH):
+        for geom in scene.geoms[: scene.ngeom]:
+            if geom.objtype == mujoco.mjtObj.mjOBJ_SITE and geom.type == mujoco.mjtGeom.mjGEOM_MESH:
+                positions[geom.objid], rotations[geom.objid] = geom.pos, geom.mat.reshape(-1)
+    return positions, rotations
+
+
 def _corners(positions, rotations, centers, sizes) -> np.ndarray:
     local = centers[:, None] + CORNERS * sizes[:, None]
     return (positions[:, None] + local @ rotations.reshape(-1, 3, 3).transpose(0, 2, 1)).reshape(-1, 3)
@@ -52,9 +61,10 @@ def _moving_points(model, data, names: Names, option, scene, radius: float):
     sites = np.flatnonzero(moving[model.site_bodyid] & _visible(model, "site", option.sitegroup))
     ground = (plane | field) & (size > radius).any(axis=1)
     box = np.where(plane[geoms, None], np.pad(size[geoms], ((0, 0), (3, 1))), model.geom_aabb[geoms])
+    site_xpos, site_xmat = _site_poses(model, data, scene)
     points = [
         _corners(data.geom_xpos[geoms], data.geom_xmat[geoms], box[:, :3], box[:, 3:]),
-        _corners(data.site_xpos[sites], data.site_xmat[sites], np.zeros((sites.size, 3)), _site_boxes(model)[sites]),
+        _corners(site_xpos[sites], site_xmat[sites], np.zeros((sites.size, 3)), _site_boxes(model)[sites]),
     ]
     owners = [np.repeat(model.geom_bodyid[geoms], len(CORNERS)), np.repeat(model.site_bodyid[sites], len(CORNERS))]
     boxes = geoms.size + sites.size
@@ -88,9 +98,10 @@ class Lens:
         self.near, self.far = float(left.frustum_near), float(left.frustum_far)
         self.orthographic = bool(left.orthographic)
         unit = 1.0 if self.orthographic else self.near
-        self.half_height = (left.frustum_top - left.frustum_bottom) / unit / 2
+        width, height = float(left.frustum_width), float(left.frustum_top - left.frustum_bottom)
+        self.half_height = height / unit / 2
         self.middle = np.array([left.frustum_center, (left.frustum_top + left.frustum_bottom) / 2]) / unit
-        self.aspect = aspect
+        self.aspect = 2 * width / height if width > 0 else aspect
 
     def measure(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         offset = points - self.position
@@ -122,7 +133,7 @@ class FreeCamera:
                 setattr(view, name, value)
         self._distance, self._lookat = distance, lookat
 
-    def _aim(self, radius: float = 0.0) -> None:
+    def _aim(self, radius: float) -> None:
         view, lens = self.view, self.lens
         azimuth, elevation = np.radians([view.azimuth, view.elevation])
         level = np.array([np.cos(azimuth), np.sin(azimuth), 0.0])
@@ -169,8 +180,8 @@ class FreeCamera:
             view.lookat[:] = view.lookat if self._lookat is None else self._lookat
             self._aim(view.distance * self._narrow / MARGIN)
             return []
-        self._aim()
         radius = view.distance * self._narrow
+        self._aim(radius / MARGIN)
         points, owners, parts, followed, labels = _moving_points(model, data, names, option, scene, radius)
         if not points.size:
             return []
