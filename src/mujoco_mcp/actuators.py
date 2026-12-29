@@ -2,11 +2,12 @@ import mujoco
 import numpy as np
 
 from .names import Names, unknown_name
-from .rounding import finite, rounded
+from .rounding import finite
 
 INPUT_LABELS = {"POS": "position", "VEL": "velocity", "FF": "feedforward"}
 IMPLIED_DYNAMICS = {"intvelocity": "integrator", "muscle": "muscle", "dcmotor": "dcmotor", "pid": "pid"}
 MAX_DISABLED_GROUP = 30
+DELAYS_ONLY_FIRST_INPUT = mujoco.mj_version() < 3_014_000
 
 
 class Controls:
@@ -89,8 +90,11 @@ def _kind(model, i: int) -> str:
 
 def _inputs(model, i: int, kind: str, size: int) -> list[str]:
     if kind == "orientation":
-        return [f"quat_{axis}" for axis in "wxyz"] if size == 4 else [f"rotvec_{axis}" for axis in "xyz"]
-    if kind not in ("pid", "dcmotor", "general"):
+        if size == 4:
+            return [f"quat_{axis}" for axis in "wxyz"]
+        integrated = model.actuator_dyntype[i] == mujoco.mjtDyn.mjDYN_INTEGRATOR
+        return [f"rotvec_{'rate_' if integrated else ''}{axis}" for axis in "xyz"]
+    if kind not in ("pid", "dcmotor"):
         return []
     members = getattr(getattr(mujoco, "mjtCtrlInput", None), "__members__", {})
     if kind == "dcmotor" and not members:
@@ -198,7 +202,7 @@ def _target(model, names: Names, i: int) -> dict:
 def _gear(model, i: int):
     row = model.actuator_gear[int(getattr(model, "actuator_outadr", range(i + 1))[i])]
     vector = int(model.actuator_trntype[i]) == mujoco.mjtTrn.mjTRN_SITE or _turns_freely(model, i)
-    return rounded(row, 9) if vector else finite(row[0])
+    return finite(row if vector else row[0])
 
 
 def describe(model, names: Names, controls: Controls) -> list[dict]:
@@ -222,6 +226,9 @@ def describe(model, names: Names, controls: Controls) -> list[dict]:
             item["ctrl_inputs"] = [
                 {"name": controls.names[start + k], **meanings[k], "ctrlrange": ranges[k]} for k in range(size)
             ]
+            if DELAYS_ONLY_FIRST_INPUT and model.actuator_delay[i]:
+                for ignored in item["ctrl_inputs"][1:]:
+                    ignored["disabled"] = True
         if int(model.actuator_trntype[i]) not in WITHOUT_GEAR:
             item["gear"] = _gear(model, i)
         item.update(**_gains(model, i, kind, inputs), **_dynamics(model, i, kind))
