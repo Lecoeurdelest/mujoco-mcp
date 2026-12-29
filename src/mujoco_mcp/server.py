@@ -190,11 +190,16 @@ def _require_step_ready(session) -> None:
         raise ValueError(session.runtime_error)
 
 
+def _remedy(session, reason: str) -> str:
+    hint = advice(session.model, reason)
+    return "" if hint in reason else f" {hint}"
+
+
 def _refuse_bad_start(session, failure: Failure | None) -> None:
     if failure and failure.state is None:
         raise ValueError(
-            f"Simulation '{session.session_id}' cannot be stepped from this state ({failure.reason}), "
-            f"so nothing was changed. {advice(session.model, failure.reason)}"
+            f"Simulation '{session.session_id}' cannot be stepped from this state ({failure.reason.rstrip('.')}), "
+            f"so nothing was changed.{_remedy(session, failure.reason)}"
         )
 
 
@@ -203,14 +208,14 @@ def _hold(session, failure: Failure) -> None:
     if WARNING_CODES.fullmatch(failure.reason):
         what = f"became unstable ({failure.reason}) {where}"
     else:
-        what = f"stopped {where}: {failure.reason}"
+        what = f"stopped {where}: {failure.reason.rstrip('.')}"
     session.load(failure.state)
     session.steps_taken += failure.held
     session.engine_warning = None
     session.runtime_error = (
         f"Simulation '{session.session_id}' {what}. It is held at the last good state, after step "
         f"{session.steps_taken} (t={float(failure.state.vector[0]):.6g} s): call mujoco_reset or restore a "
-        f"snapshot before stepping. {advice(session.model, failure.reason)}"
+        f"snapshot before stepping.{_remedy(session, failure.reason)}"
     )
     raise ValueError(session.runtime_error)
 
@@ -626,6 +631,7 @@ def mujoco_step_guarded(
                 session.model, session.data, nsteps, load, force_limit,
                 on_sample=record if record_every else None, record_every=record_every,
             )
+            _refuse_bad_start(session, failure)
             session.steps_taken = first
             if failure is None:
                 session.steps_taken += guard["executed_steps"]
@@ -711,8 +717,8 @@ def mujoco_get_provenance(session_id: str) -> dict:
 def mujoco_get_snapshot(session_id: str) -> dict:
     """Get unrounded mjSTATE_INTEGRATION plus step/noise counters, guard status and a checksum.
 
-    Includes act, warm-start, applied forces, mocap and other integration inputs,
-    beyond qpos/qvel. Persist this JSON unchanged in your project. Pause before capture.
+    Includes act, warm-start, applied forces, mocap, sleeping bodies and other integration
+    inputs, beyond qpos/qvel. Persist this JSON unchanged in your project. Pause before capture.
     """
     session = REGISTRY.get(session_id)
     with session.lock:

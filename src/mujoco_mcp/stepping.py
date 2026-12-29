@@ -12,14 +12,18 @@ MAX_CHUNK = 1000
 CHUNK_SECONDS = 0.05
 SLEEP_FLAG = int(mujoco.mjtEnableBit.mjENBL_SLEEP)
 FULLY_AWAKE = -(1 + mujoco.mjMINAWAKE)
+FROZEN_WHILE_ASLEEP = (
+    "qacc_smooth", "qfrc_smooth", "act_dot", "sensordata", "subtree_linvel", "subtree_angmom",
+)
 ENGINE_ERROR = "engine error"
+STEPPED = ("qpos", "qvel")
+EVALUATED = (*STEPPED, "qacc")
 
 
 @dataclass(frozen=True)
 class SleepState:
     tree_asleep: np.ndarray
-    qacc_smooth: np.ndarray
-    sensordata: np.ndarray
+    frozen: dict[str, np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -61,19 +65,47 @@ def _set_sleep(model, data, asleep: np.ndarray) -> None:
         setattr(data, count, int(indices.size))
 
 
-def capture(model, data) -> SimState:
+def _vector(model, data) -> np.ndarray:
     vector = np.empty(mujoco.mj_stateSize(model, STATE_SPEC))
     mujoco.mj_getState(model, data, vector, STATE_SPEC)
+    return vector
+
+
+def _wake_disturbed(model, data) -> None:
+    if sleeping(model, data):
+        mujoco.mj_kinematics(model, data)
+
+
+def capture(model, data) -> SimState:
     if not can_sleep(model):
-        return SimState(vector)
-    return SimState(vector, SleepState(data.tree_asleep.copy(), data.qacc_smooth.copy(), data.sensordata.copy()))
+        return SimState(_vector(model, data))
+    _wake_disturbed(model, data)
+    names = FROZEN_WHILE_ASLEEP if sleeping(model, data) else ()
+    frozen = {name: getattr(data, name).flatten() for name in names}
+    return SimState(_vector(model, data), SleepState(data.tree_asleep.copy(), frozen))
 
 
-def refresh(model, data) -> None:
+def _forward(model, data) -> int:
     warmstart = data.qacc_warmstart.copy()
     data.flg_energypos = data.flg_energyvel = 0
     mujoco.mj_forward(model, data)
     data.qacc_warmstart[:] = warmstart
+    return int(np.count_nonzero(data.tree_asleep < 0))
+
+
+def refresh(model, data) -> None:
+    _wake_disturbed(model, data)
+    if not sleeping(model, data):
+        _forward(model, data)
+        return
+    asleep, smooth = data.tree_asleep.copy(), data.qacc_smooth.copy()
+    before = awake = int(np.count_nonzero(asleep < 0))
+    while awake < (found := _forward(model, data)):
+        awake = found
+    if awake > before:
+        _set_sleep(model, data, asleep)
+        resting = asleep[model.dof_treeid] >= 0
+        data.qacc_smooth[resting] = smooth[resting]
 
 
 def _load_awake(model, data, vector: np.ndarray) -> None:
@@ -90,9 +122,8 @@ def restore(model, data, state: SimState) -> None:
         return
     _set_sleep(model, data, state.sleep.tree_asleep)
     if sleeping(model, data):
-        resting = data.tree_asleep[model.dof_treeid] >= 0
-        data.qacc_smooth[resting] = state.sleep.qacc_smooth[resting]
-        data.sensordata[:] = state.sleep.sensordata
+        for name, values in state.sleep.frozen.items():
+            getattr(data, name).reshape(-1)[:] = values
         refresh(model, data)
 
 
@@ -100,8 +131,10 @@ def awake_view(model, data, view=None):
     if not sleeping(model, data):
         return data
     view = mujoco.MjData(model) if view is None else view
-    _load_awake(model, view, capture(model, data).vector)
-    refresh(model, view)
+    _load_awake(model, view, _vector(model, data))
+    reason = attempt(lambda: refresh(model, view), view, 0)
+    if reason:
+        raise ValueError(f"The contacts of sleeping bodies cannot be evaluated ({reason}). {advice(model, reason)}")
     return view
 
 
@@ -109,26 +142,26 @@ def warning_counts(data) -> np.ndarray:
     return data.warning.number.copy()
 
 
-def instability(data, warnings_before) -> str | None:
+def instability(data, warnings_before, checked) -> str | None:
     raised = np.flatnonzero(warning_counts(data) > warnings_before)
     if raised.size:
         return ", ".join(
             mujoco.mjtWarning(int(i)).name.removeprefix("mjWARN_").lower() for i in raised
         )
-    for name in ("qpos", "qvel", "qacc"):
+    for name in checked:
         if not np.all(np.abs(getattr(data, name)) <= mujoco.mjMAXVAL):
             return f"bad{name}"
     return None
 
 
-def attempt(action: Callable[[], None], data, warnings_before) -> str | None:
+def attempt(action: Callable[[], None], data, warnings_before, checked=EVALUATED) -> str | None:
     try:
         action()
     except ValueError as exc:
         return str(exc)
     except Exception as exc:
         return f"{ENGINE_ERROR}: {exc}"
-    return instability(data, warnings_before)
+    return instability(data, warnings_before, checked)
 
 
 def advice(model, reason: str) -> str:
@@ -138,6 +171,8 @@ def advice(model, reason: str) -> str:
             f"The model reserves {model.narena / 2**20:.3g} MiB for contacts and constraints: raise it "
             'with <size memory="..."/> in the MJCF, or reduce simultaneous contacts.'
         )
+    if "mj_sleep" in reason:
+        return "This MuJoCo version cannot let these bodies sleep: turn the sleep flag off, or use a newer version."
     if "inertia" in reason:
         return "Check the model for near-zero masses or inertias."
     if "flex" in reason:
@@ -155,8 +190,8 @@ def locate_failure(model, start: SimState, count: int, poll: Callable[[], None])
     for index in range(count + 1):
         poll()
         current, time = capture(model, data), float(data.time)
-        advance_one = refresh if index == count else mujoco.mj_step
-        reason = attempt(lambda: advance_one(model, data), data, warnings)
+        advance_one, checked = (refresh, EVALUATED) if index == count else (mujoco.mj_step, STEPPED)
+        reason = attempt(lambda: advance_one(model, data), data, warnings, checked)
         if reason:
             return Failure(reason, index, time, max(index - 1, 0), held)
         held = current
@@ -171,14 +206,11 @@ def advance(model, data, nsteps: int, poll: Callable[[], None] = check_cancelled
         count = min(chunk, nsteps - executed)
         final = executed + count == nsteps
         start = capture(model, data)
-
-        def run():
-            mujoco.mj_step(model, data, nstep=count)
-            if final:
-                refresh(model, data)
-
         began = perf_counter()
-        if attempt(run, data, warnings):
+        reason = attempt(lambda: mujoco.mj_step(model, data, nstep=count), data, warnings, STEPPED)
+        if final and not reason:
+            reason = attempt(lambda: refresh(model, data), data, warnings)
+        if reason:
             failure = locate_failure(model, start, count, poll)
             if failure.state is None and previous is not None:
                 earlier, steps = previous
