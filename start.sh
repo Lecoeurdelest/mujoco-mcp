@@ -9,7 +9,7 @@ while [ -L "$script" ]; do
         *) script=$(dirname -- "$script")/$target ;;
     esac
 done
-project_dir=$(CDPATH= cd -- "$(dirname -- "$script")" && pwd)
+project_dir=$(CDPATH= cd -P -- "$(dirname -- "$script")" && pwd)
 if [ ! -x "$project_dir/.venv/bin/python" ]; then
     printf 'No Python environment in %s. Run there: uv sync\n' "$project_dir" >&2
     exit 1

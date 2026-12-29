@@ -82,7 +82,7 @@ async def main(url: str) -> None:
             print(f"connected to {info.serverInfo.name}; {len(tools)} MCP tools")
 
             sessions = (await call(client, "mujoco_list_sessions"))["sessions"]
-            shown = [s["session_id"] for s in sessions if s["viewer_open"] and s["source"] == str(MODEL)]
+            shown = [s["session_id"] for s in sessions if s["viewer_open"] and Path(s["source"]).resolve() == MODEL]
             if shown:
                 await drive(client, shown[0])
                 print("done; the session keeps its final state. Press Ctrl+C in the server terminal to stop it.")
