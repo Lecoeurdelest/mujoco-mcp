@@ -1,4 +1,3 @@
-import json
 import threading
 import time
 
@@ -44,11 +43,11 @@ def window(monkeypatch):
 
 
 def load():
-    return json.loads(S.mujoco_load_model(sample="pendulum"))["session_id"]
+    return S.mujoco_load_model(sample="pendulum")["session_id"]
 
 
 def state(sid):
-    return json.loads(S.mujoco_get_state(sid))
+    return S.mujoco_get_state(sid)
 
 
 def test_play_pause_and_shared_state(window):
@@ -66,7 +65,7 @@ def test_play_pause_and_shared_state(window):
     assert state(sid) == paused
     assert paused["ctrl"] == [0.5]
     assert window.data.qpos.tolist() != [0.0]
-    stepped = json.loads(S.mujoco_step(sid, nsteps=100))
+    stepped = S.mujoco_step(sid, nsteps=100)
     assert stepped["time"] == pytest.approx(paused["time"] + 0.2)
     assert stepped["sensors"]["hinge_pos"] == stepped["qpos"][0]
 
@@ -78,8 +77,8 @@ def test_close_window_pauses_without_losing_session(window):
     window.close()  # Simulate the user clicking the window's close button.
     eventually(lambda: not state(sid)["viewer_open"])
     assert not state(sid)["running"]
-    assert json.loads(S.mujoco_list_sessions())["count"] == 1
-    assert json.loads(S.mujoco_step(sid))["time"] > 0
+    assert S.mujoco_list_sessions()["count"] == 1
+    assert S.mujoco_step(sid)["time"] > 0
 
 
 def test_close_session_stops_worker(window):
@@ -89,7 +88,7 @@ def test_close_session_stops_worker(window):
     S.mujoco_close_session(sid)
     assert window.closed.is_set()
     assert S.VIEWER._thread is None
-    assert json.loads(S.mujoco_list_sessions())["count"] == 0
+    assert S.mujoco_list_sessions()["count"] == 0
 
 
 def test_instability_pauses_and_requires_reset(window):
@@ -101,7 +100,7 @@ def test_instability_pauses_and_requires_reset(window):
     assert not state(sid)["running"]
     with pytest.raises(ValueError, match="mujoco_reset"):
         S.mujoco_set_running(sid, True)
-    reset = json.loads(S.mujoco_reset(sid))
+    reset = S.mujoco_reset(sid)
     assert reset["time"] == 0 and reset["runtime_error"] is None
     S.mujoco_set_running(sid, True)
     eventually(lambda: state(sid)["time"] > 0)

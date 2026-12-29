@@ -1,5 +1,3 @@
-import json
-
 import pytest
 
 from mujoco_mcp import server as S
@@ -9,7 +7,7 @@ MINI_XML = '<mujoco><worldbody><body name="b"><joint name="j" type="hinge"/><geo
 
 
 def load(sample="pendulum", **kw):
-    return json.loads(S.mujoco_load_model(sample=sample, **kw))
+    return S.mujoco_load_model(sample=sample, **kw)
 
 
 def test_load_sample_summary():
@@ -23,11 +21,11 @@ def test_load_sample_summary():
 
 
 def test_load_xml_string_and_file(tmp_path):
-    r = json.loads(S.mujoco_load_model(xml_string=MINI_XML))
+    r = S.mujoco_load_model(xml_string=MINI_XML)
     assert r["source"] == "xml_string" and r["nq"] == 1
     p = tmp_path / "m.xml"
     p.write_text(MINI_XML)
-    r2 = json.loads(S.mujoco_load_model(file_path=str(p)))
+    r2 = S.mujoco_load_model(file_path=str(p))
     assert r2["source"] == str(p) and r2["joints"] == ["j"]
 
 
@@ -52,7 +50,7 @@ def test_model_roots_restriction(tmp_path, monkeypatch):
     inside.write_text(MINI_XML)
     outside = tmp_path / "m.xml"
     outside.write_text(MINI_XML)
-    assert json.loads(S.mujoco_load_model(file_path=str(inside)))["nq"] == 1
+    assert S.mujoco_load_model(file_path=str(inside))["nq"] == 1
     with pytest.raises(ValueError, match="MUJOCO_MCP_MODEL_ROOTS"):
         S.mujoco_load_model(file_path=str(outside))
 
@@ -72,8 +70,8 @@ def test_session_ids_and_limits(monkeypatch):
 def test_step_physics_and_determinism():
     a = load("box_drop")["session_id"]
     b = load("box_drop")["session_id"]
-    sa = json.loads(S.mujoco_step(a, nsteps=500))
-    sb = json.loads(S.mujoco_step(b, nsteps=500))
+    sa = S.mujoco_step(a, nsteps=500)
+    sb = S.mujoco_step(b, nsteps=500)
     assert sa["qpos"] == sb["qpos"]
     assert sa["time"] == 1.0 and sa["steps_taken"] == 500
     assert sa["qpos"][2] < 0.5
@@ -81,9 +79,9 @@ def test_step_physics_and_determinism():
 
 def test_ctrl_forms_and_errors():
     sid = load("arm2")["session_id"]
-    st = json.loads(S.mujoco_step(sid, nsteps=10, ctrl={"shoulder_motor": 0.5}))
+    st = S.mujoco_step(sid, nsteps=10, ctrl={"shoulder_motor": 0.5})
     assert st["ctrl"] == [0.5, 0.0]
-    st = json.loads(S.mujoco_step(sid, nsteps=10, ctrl=[0.1, -0.2]))
+    st = S.mujoco_step(sid, nsteps=10, ctrl=[0.1, -0.2])
     assert st["ctrl"] == [0.1, -0.2]
     with pytest.raises(ValueError, match="Unknown actuator"):
         S.mujoco_step(sid, ctrl={"wrist": 1.0})
@@ -104,7 +102,7 @@ def test_unknown_session_errors():
 def test_get_state_includes_and_contacts():
     sid = load("box_drop")["session_id"]
     S.mujoco_step(sid, nsteps=1500)
-    st = json.loads(S.mujoco_get_state(sid, include=["bodies", "contacts"]))
+    st = S.mujoco_get_state(sid, include=["bodies", "contacts"])
     assert "qpos" not in st and "sensors" not in st
     assert st["bodies"]["box"]["pos"][2] < 0.1
     assert st["contacts"]["ncon"] >= 3
@@ -116,7 +114,7 @@ def test_get_state_includes_and_contacts():
 
 def test_set_state_roundtrip_and_validation():
     sid = load()["session_id"]
-    st = json.loads(S.mujoco_set_state(sid, qpos=[1.5], qvel=[-0.25], time=2.0))
+    st = S.mujoco_set_state(sid, qpos=[1.5], qvel=[-0.25], time=2.0)
     assert st["qpos"] == [1.5] and st["qvel"] == [-0.25] and st["time"] == 2.0
     assert st["sensors"]["hinge_pos"] == pytest.approx(1.5)
     with pytest.raises(ValueError, match="nq"):
@@ -128,10 +126,10 @@ def test_set_state_roundtrip_and_validation():
 def test_reset_keyframes():
     sid = load()["session_id"]
     S.mujoco_step(sid, nsteps=100, ctrl=[1.0])
-    st = json.loads(S.mujoco_reset(sid, keyframe="up"))
+    st = S.mujoco_reset(sid, keyframe="up")
     assert st["qpos"][0] == pytest.approx(3.14159) and st["time"] == 0.0
-    assert json.loads(S.mujoco_reset(sid))["qpos"] == [0.0]
-    assert json.loads(S.mujoco_reset(sid, keyframe=1))["qpos"][0] == pytest.approx(3.14159)
+    assert S.mujoco_reset(sid)["qpos"] == [0.0]
+    assert S.mujoco_reset(sid, keyframe=1)["qpos"][0] == pytest.approx(3.14159)
     with pytest.raises(ValueError, match="Unknown keyframe"):
         S.mujoco_reset(sid, keyframe="sideways")
     with pytest.raises(ValueError, match="out of range"):
@@ -151,7 +149,7 @@ def test_instability_detection():
 
 def test_model_info_details():
     sid = load("cartpole")["session_id"]
-    info = json.loads(S.mujoco_model_info(sid))
+    info = S.mujoco_model_info(sid)
     joints = {j["name"]: j for j in info["joints"]}
     assert joints["slide"]["type"] == "slide" and joints["hinge"]["type"] == "hinge"
     assert joints["slide"]["range"] == [-0.9, 0.9]
@@ -166,16 +164,31 @@ def test_model_info_details():
 
 def test_precision_rounding():
     sid = load()["session_id"]
-    st = json.loads(S.mujoco_step(sid, nsteps=37, ctrl=[0.7], precision=3))
+    st = S.mujoco_step(sid, nsteps=37, ctrl=[0.7], precision=3)
     assert all(round(v, 3) == v for v in st["qpos"] + st["qvel"])
 
 
 def test_sessions_lifecycle():
     a = load()["session_id"]
     b = load("arm2")["session_id"]
-    ls = json.loads(S.mujoco_list_sessions())
+    ls = S.mujoco_list_sessions()
     assert ls["count"] == 2
     assert [s["session_id"] for s in ls["sessions"]] == [a, b]
-    assert json.loads(S.mujoco_close_session(a)) == {"closed": a, "remaining": [b]}
+    assert S.mujoco_close_session(a) == {"closed": a, "remaining": [b]}
     with pytest.raises(ValueError, match="Unknown session"):
         S.mujoco_close_session(a)
+
+
+def test_sample_schema_matches_bundled_files():
+    schema = S.mcp._tool_manager.get_tool("mujoco_load_model").parameters["properties"]["sample"]
+    assert next(o["enum"] for o in schema["anyOf"] if "enum" in o) == S._samples()
+
+
+def test_transport_security_accepts_only_loopback_and_configured_hosts():
+    loopback = S._transport_security("127.0.0.1", [])
+    assert loopback.enable_dns_rebinding_protection
+    assert "127.0.0.1:*" in loopback.allowed_hosts
+    remote = S._transport_security("0.0.0.0", ["robot.lan"])
+    assert {"robot.lan", "robot.lan:*"} <= set(remote.allowed_hosts)
+    assert "https://robot.lan" in remote.allowed_origins
+    assert not any("0.0.0.0" in h for h in S._transport_security("0.0.0.0", []).allowed_hosts)
