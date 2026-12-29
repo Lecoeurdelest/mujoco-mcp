@@ -37,7 +37,7 @@ mujoco_step({"session_id":"main","nsteps":100,"ctrl":[0.2]})
 mujoco_get_state({"session_id":"main"})
 ```
 
-Use the MCP play/pause tools for playback. State responses include `viewer_open`, `running`, and `runtime_error`. The window and the tools share one state: a control slider, a dragged body, an equality constraint or a physics option that you change in the window changes the session at once. Files that the window saves, such as screenshots, go to the folder the server was started in, or to the temporary folder if that one is read-only. Closing the window pauses the session but keeps its state available; `mujoco_open_viewer` reopens it. One window per server is supported; close that viewer before opening another session. Reset pauses playback and clears runtime errors. Sessions are in memory and end when the server stops.
+Use the MCP play/pause tools for playback. State responses include `viewer_open`, `running`, and `runtime_error`. The window and the tools share one state: a control slider, a dragged body, an equality constraint or a physics option that you change in the window changes the session at once. Files that the window saves, such as screenshots, go to the folder the server was started in or, if that one cannot be written, to a new folder inside the temporary folder, which the log names. Closing the window pauses the session but keeps its state available; `mujoco_open_viewer` reopens it. One window per server is supported; close that viewer before opening another session. Reset pauses playback and clears runtime errors. Sessions are in memory and end when the server stops.
 
 Verify the connection without changing the model:
 
@@ -187,7 +187,7 @@ Errors come back with `isError=true` and an actionable message (valid session id
 
 - `file_path`: any MJCF `.xml` (relative includes/assets resolve normally) or compiled `.mjb`, resolved on the machine running the server. An `.mjb` loads only in the MuJoCo version that wrote it. Meshes, textures and height fields are read again on every load, so regenerated files take effect. If the path is a symbolic link, all includes and assets are taken from the folder of the link or, when one is missing there, all of them from the folder of its target. The two folders are not mixed; `source` in the reply names the file that was used.
 - MuJoCo Menagerie: `git clone https://github.com/google-deepmind/mujoco_menagerie`, then `file_path=".../mujoco_menagerie/franka_emika_panda/scene.xml"`.
-- `xml_string`: for models generated on the fly by the agent.
+- `xml_string`: for models generated on the fly by the agent. Relative file names in it are resolved from the folder the server was started in.
 
 ## Rendering
 

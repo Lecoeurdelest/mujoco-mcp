@@ -7,6 +7,7 @@ import mujoco
 import numpy as np
 
 from .display import WINDOWS, has_window_system, offscreen_backend
+from .folders import leave_unusable_folder
 from .framing import FreeCamera, Lens
 from .stepping import awake_view
 
@@ -66,8 +67,10 @@ def _draw(model, data, option, view, width: int, height: int, max_geom: int, aim
             backend = offscreen_backend()
             if backend == "disabled":
                 raise ValueError("rendering is disabled by MUJOCO_GL")
-            if backend == "glfw" and not has_window_system():
-                raise ValueError("this server has no display, and no headless backend is loaded")
+            if backend == "glfw":
+                leave_unusable_folder()
+                if not has_window_system():
+                    raise ValueError("this server has no display, and no headless backend is loaded")
             alone = WINDOWS.exclusive() if backend == "glfw" else nullcontext()
             with alone, mujoco.Renderer(model, height=height, width=width, max_geom=max_geom) as renderer:
                 renderer.update_scene(data, camera=view, scene_option=option)

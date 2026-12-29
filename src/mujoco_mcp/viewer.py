@@ -9,7 +9,7 @@ from collections.abc import Callable
 import numpy as np
 
 from .display import WINDOWS, has_window_system, offscreen_backend
-from .folders import leave_read_only_folder
+from .folders import leave_unusable_folder
 from .sessions import SimSession
 from .stepping import attempt, refresh, renew_awake, state_vector, state_warning, warning_counts
 
@@ -99,12 +99,12 @@ class ViewerController:
                     "MUJOCO_GL=osmesa renders images only and cannot show a window. "
                     "Restart the server without it, or use mujoco_render."
                 )
+            leave_unusable_folder()
             if not has_window_system():
                 raise ValueError(
                     "No display is available to this server. Use mujoco_render to see the scene, "
                     "or start the server on a machine with a desktop session."
                 )
-            leave_read_only_folder()
             with session.lock:
                 deadline = time.monotonic() + 3
                 with session.unchanged_data():
