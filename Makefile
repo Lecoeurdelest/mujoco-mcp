@@ -40,7 +40,7 @@ server:
 	@$(SERVER)
 
 stdio-config:
-	@printf '{\n  "mcpServers": {\n    "mujoco": {\n      "command": "%s",\n      "args": ["--viewer", "--sample", "pendulum"]\n    }\n  }\n}\n' '$(CURDIR)/start.sh'
+	@printf '{\n  "mcpServers": {\n    "mujoco": {\n      "command": "%s",\n      "args": ["--viewer", "--sample", "pendulum"]\n    }\n  }\n}\n' "$$(pwd | sed 's/[\\"]/\\&/g')/start.sh"
 
 server-http:
 	$(SERVER) --transport streamable-http --host $(HOST) --port $(PORT) --viewer --sample pendulum
