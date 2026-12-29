@@ -102,8 +102,8 @@ def stop_on_interrupt() -> None:
         signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
-def leave(close_viewer: Callable[[], None], code: int) -> None:
-    closer = threading.Thread(target=close_viewer, daemon=True)
+def leave(shut_down: Callable[[], None], code: int) -> None:
+    closer = threading.Thread(target=shut_down, daemon=True)
     closer.start()
     closer.join(CLOSE_SECONDS)
     logging.shutdown()

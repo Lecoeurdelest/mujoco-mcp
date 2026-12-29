@@ -21,7 +21,7 @@ from . import render as R
 from .calls import Server, clean_text, is_busy
 from .cancellation import check_cancelled
 from .contact import ContactLoad, guarded_step
-from .folders import typed_path
+from .folders import remove_unused_folder, typed_path
 from .framing import FreeCamera
 from .rollout import MAX_CANDIDATES, MAX_TOTAL_STEPS, rollout
 from .sessions import SessionRegistry, SimSession, check_session_id, session_limit
@@ -121,6 +121,11 @@ def _restore_adhesion(model) -> "mujoco.MjModel":
     return model
 
 
+def _load_text(text: str) -> "mujoco.MjModel":
+    name = str(typed_path("model_.xml"))
+    return mujoco.MjModel.from_xml_path(name, {name: text.encode()})
+
+
 def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
     given = [x for x in (sample, file_path, xml_string) if x]
     if len(given) != 1:
@@ -144,7 +149,7 @@ def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
                 f"{mujoco.__version__}: load the MJCF .xml instead, or compile the file again."
             )
     else:
-        loader, places = mujoco.MjModel.from_xml_string, [(xml_string, "xml_string")]
+        loader, places = _load_text, [(xml_string, "xml_string")]
     mujoco.mj_setCacheCapacity(mujoco.mj_getCache(), 0)
     for argument, source in places:
         try:
@@ -959,6 +964,11 @@ def _preload(args) -> None:
     logging.info("Loaded MuJoCo session '%s'", args.session_id)
 
 
+def _shut_down() -> None:
+    VIEWER.close()
+    remove_unused_folder()
+
+
 def main() -> None:
     args = _arguments()
     logging.basicConfig(
@@ -984,7 +994,7 @@ def main() -> None:
     except Exception:
         logging.exception("Server stopped")
     finally:
-        transport.leave(VIEWER.close, code)
+        transport.leave(_shut_down, code)
 
 
 if __name__ == "__main__":
