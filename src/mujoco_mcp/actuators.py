@@ -2,8 +2,11 @@ import mujoco
 import numpy as np
 
 from .names import Names, unknown_name
+from .rounding import finite, rounded
 
 INPUT_LABELS = {"POS": "position", "VEL": "velocity", "FF": "feedforward"}
+IMPLIED_DYNAMICS = {"intvelocity": "integrator", "muscle": "muscle", "dcmotor": "dcmotor", "pid": "pid"}
+MAX_DISABLED_GROUP = 30
 
 
 class Controls:
@@ -94,8 +97,50 @@ def _inputs(model, i: int, kind: str, size: int) -> list[str]:
     return [INPUT_LABELS.get(member, member.lower()) for member in listed if member != "NONE"]
 
 
+def _word(enum, value, prefix: str) -> str:
+    return enum(int(value)).name.removeprefix(prefix).lower()
+
+
+def _law(model, i: int) -> dict:
+    gain = _word(mujoco.mjtGain, model.actuator_gaintype[i], "mjGAIN_")
+    bias = _word(mujoco.mjtBias, model.actuator_biastype[i], "mjBIAS_")
+    gains, biases = model.actuator_gainprm[i], model.actuator_biasprm[i]
+    law = {"gain": {"fixed": gains[0], "affine": gains[:3]}.get(gain, gain)}
+    if bias == "affine" and biases[:3].any():
+        law["bias"] = biases[:3]
+    elif bias not in ("none", "affine"):
+        law["bias"] = bias
+    return {name: value if isinstance(value, str) else finite(value) for name, value in law.items()}
+
+
+def _dynamics(model, i: int, kind: str) -> dict:
+    name = _word(mujoco.mjtDyn, model.actuator_dyntype[i], "mjDYN_")
+    out = {}
+    if name not in ("none", IMPLIED_DYNAMICS.get(kind)):
+        out["dynamics"] = name
+    if name in ("filter", "filterexact"):
+        out["timeconst"] = finite(model.actuator_dynprm[i][0])
+    elif name == "muscle":
+        out["timeconst"] = finite(model.actuator_dynprm[i][:2])
+    if model.actuator_actlimited[i]:
+        out["actrange"] = rounded(model.actuator_actrange[i], 6)
+    if model.actuator_delay[i]:
+        out["delay"] = finite(model.actuator_delay[i])
+    return out
+
+
+def _disabled(model, i: int) -> bool:
+    group = int(model.actuator_group[i])
+    return bool(
+        model.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_ACTUATION)
+        or 0 <= group <= MAX_DISABLED_GROUP and model.opt.disableactuator >> group & 1
+    )
+
+
 def _gains(model, i: int, kind: str, inputs: list[str]) -> dict:
     gains, biases = model.actuator_gainprm[i], model.actuator_biasprm[i]
+    if kind in ("motor", "adhesion", "general", "cylinder"):
+        return _law(model, i)
     if kind in ("position", "intvelocity", "orientation"):
         values = {"kp": gains[0], "kv": -biases[2]}
     elif kind == "pid":
@@ -108,11 +153,17 @@ def _gains(model, i: int, kind: str, inputs: list[str]) -> dict:
         values = {"kv": gains[0]}
     elif kind == "damper":
         values = {"kv": -gains[2]}
-    elif kind in ("motor", "adhesion", "general"):
-        values = {"gain": gains[0]}
     else:
         values = {}
-    return {name: float(value) + 0.0 for name, value in values.items()}
+    return {name: finite(value) for name, value in values.items()}
+
+
+def _turns_freely(model, i: int) -> bool:
+    T, J = mujoco.mjtTrn, mujoco.mjtJoint
+    return (
+        int(model.actuator_trntype[i]) in (T.mjTRN_JOINT, T.mjTRN_JOINTINPARENT)
+        and int(model.jnt_type[int(model.actuator_trnid[i][0])]) in (J.mjJNT_FREE, J.mjJNT_BALL)
+    )
 
 
 def _target(model, names: Names, i: int) -> dict:
@@ -122,7 +173,9 @@ def _target(model, names: Names, i: int) -> dict:
     if kind in (T.mjTRN_JOINT, T.mjTRN_JOINTINPARENT, _member(T, "mjTRN_SO3")) and first >= 0:
         if kind == _member(T, "mjTRN_SO3") and second >= 0:
             return {"target_type": "site", "target": names.name("site", first), "ref_site": names.name("site", second)}
-        return {"target_type": "joint", "target": names.name("joint", first)}
+        target = {"target_type": "joint", "target": names.name("joint", first)}
+        in_parent = kind == T.mjTRN_JOINTINPARENT and _turns_freely(model, i)
+        return {**target, "gear_frame": "parent"} if in_parent else target
     if kind == T.mjTRN_TENDON:
         return {"target_type": "tendon", "target": names.name("tendon", first)}
     if kind == T.mjTRN_BODY:
@@ -138,34 +191,33 @@ def _target(model, names: Names, i: int) -> dict:
 
 def _gear(model, i: int):
     row = model.actuator_gear[int(getattr(model, "actuator_outadr", range(i + 1))[i])]
-    kind, joint = int(model.actuator_trntype[i]), int(model.actuator_trnid[i][0])
-    J = mujoco.mjtJoint
-    vector = kind == mujoco.mjtTrn.mjTRN_SITE or (
-        kind in (mujoco.mjtTrn.mjTRN_JOINT, mujoco.mjtTrn.mjTRN_JOINTINPARENT)
-        and int(model.jnt_type[joint]) in (J.mjJNT_FREE, J.mjJNT_BALL)
-    )
-    return np.round(row, 9).tolist() if vector else float(row[0])
+    vector = int(model.actuator_trntype[i]) == mujoco.mjtTrn.mjTRN_SITE or _turns_freely(model, i)
+    return rounded(row, 9) if vector else finite(row[0])
 
 
 def describe(model, names: Names, controls: Controls) -> list[dict]:
     out = []
     for i, (name, (start, size)) in enumerate(zip(controls.actuators, controls.spans)):
         ranges = [
-            np.round(model.actuator_ctrlrange[k], 6).tolist() if model.actuator_ctrllimited[k] else None
+            rounded(model.actuator_ctrlrange[k], 6) if model.actuator_ctrllimited[k] else None
             for k in range(start, start + size)
         ]
         kind = _kind(model, i)
         inputs = _inputs(model, i, kind, size)
         meanings = [{"input": label} for label in inputs] if len(inputs) == size else [{}] * size
         item = {"name": name, "type": kind, **_target(model, names, i)}
+        if kind == "plugin":
+            item["plugin"] = names.name("plugin", int(model.actuator_plugin[i]))
+        if _disabled(model, i):
+            item["disabled"] = True
         if size == 1:
             item.update(**meanings[0], ctrlrange=ranges[0])
         else:
             item["ctrl_inputs"] = [
                 {"name": controls.names[start + k], **meanings[k], "ctrlrange": ranges[k]} for k in range(size)
             ]
-        item.update(gear=_gear(model, i), **_gains(model, i, kind, inputs))
+        item.update(gear=_gear(model, i), **_gains(model, i, kind, inputs), **_dynamics(model, i, kind))
         if model.actuator_forcelimited[i]:
-            item["forcerange"] = np.round(model.actuator_forcerange[i], 6).tolist()
+            item["forcerange"] = rounded(model.actuator_forcerange[i], 6)
         out.append(item)
     return out

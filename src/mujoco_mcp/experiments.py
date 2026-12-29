@@ -30,8 +30,8 @@ class ExperimentConfig(BaseModel):
     geom_friction: dict[str, list[float]] = Field(
         default_factory=dict,
         description="Geom -> [sliding, torsional, rolling], all nonnegative; torsional counts from condim 4 and "
-                    "rolling at condim 6. A contact uses the larger value of its two geoms, so set both, or a "
-                    "pair_friction")
+                    "rolling at condim 6. A contact normally uses the larger value of its two geoms, so set both, "
+                    "or a pair_friction")
     pair_friction: dict[str, list[float]] = Field(
         default_factory=dict,
         description="Explicit contact pair -> [sliding1, sliding2, torsional, rolling1, rolling2], all nonnegative")

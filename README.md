@@ -108,7 +108,7 @@ uv run mujoco-mcp --transport streamable-http --port 8000  # HTTP, binds 127.0.0
 Conventions:
 
 - Each result carries the same payload twice: `structuredContent` (an object, no parsing needed) and a compact JSON text block. `mujoco_render` adds an image block. `ctrl` follows actuator order. For `qpos`/`qvel`, use joint types and `qpos_adr`/`dof_adr` from `mujoco_model_info`: free and ball joints occupy multiple entries.
-- `ctrl` is either a full vector in actuator order or `{actuator_name: value}` for a subset; it persists on the session until changed. `mujoco_model_info` gives each actuator's `type`: a `motor` takes a force or torque, a `position` or `velocity` servo a setpoint. An actuator with several inputs takes them as `name[0]`, `name[1]`, …, and its `ctrl_inputs` say what each one means.
+- `ctrl` is either a full vector in actuator order or `{actuator_name: value}` for a subset; it persists on the session until changed. `mujoco_model_info` gives each actuator's `type`: a `motor` takes a force or torque, a `position` or `velocity` servo a setpoint. For types that do not say it, such as `general`, it lists the force law (`gain`, `bias`, `dynamics`); `disabled: true` marks an actuator whose `ctrl` has no effect. An actuator with several inputs takes them as `name[0]`, `name[1]`, …, and its `ctrl_inputs` say what each one means.
 - The engine clamps `ctrl` to `ctrlrange`. When that happens, state replies add `clamped_ctrl`, the values in effect, whatever `include` selects.
 - `include` selects state blocks: `qpos`, `qvel`, `ctrl`, `sensors` (the default four), `sensors_raw` (without configured observation noise), `bodies` (world-frame pos/quat), `contacts` (geom pairs, penetration depth, normal force; capped at 20). Wrench/guard calculations use all contacts, not this display cap.
 - `precision` (default 5, in guarded stepping 9) rounds state views; wrench values and snapshots are unrounded. Use snapshots for exact continuation, not rounded `get_state` results.
@@ -118,7 +118,7 @@ Conventions:
 - To choose between controls, use `mujoco_rollout` rather than snapshot/step/restore loops. A candidate is a list of ctrl segments, each held for `hold_steps`; its result equals one `mujoco_step(nsteps=hold_steps)` per segment. Diverged candidates are reported individually. Rollouts have no force guard and a total budget of 500,000 steps.
 - Pause real-time playback before calling `mujoco_step`. Its returned sensors/body poses are recomputed at the final state. Use `mujoco_set_running(running=true, ctrl=...)` to update controls during playback.
 - Force limits apply only during `mujoco_step_guarded`, not ordinary stepping/playback. Once tripped, the stop blocks every stepping path until reset (including experiment reconfiguration) or restoration of a pre-stop snapshot. Detection is at physics-step boundaries and does not guarantee zero overshoot or physical-robot safety.
-- A trace or rollout whose reply would exceed 200,000 numbers is refused and changes nothing; record less often or select fewer blocks.
+- A trace or rollout that would hold more than 200,000 numbers is refused and changes nothing; record less often or select fewer blocks.
 
 When a call does not succeed:
 
@@ -197,7 +197,7 @@ Errors come back with `isError=true` and an actionable message (valid session id
 sudo apt-get install -y libegl1 libegl-mesa0 libopengl0
 ```
 
-Without `camera`, a free camera frames the model and follows bodies that leave the picture, unless you set `distance` or `lookat`. The JSON block returns the `view` it used, ready for the next call, and lists in `out_of_view` the bodies that are too far away to frame. For a model with an orthographic camera, `distance` sets the zoom. `show_contacts` draws contact points and force arrows through translucent bodies; `contact_forces.arrow_m_per_N` is the drawn arrow length per newton.
+Without `camera`, a free camera frames the model and follows bodies that leave the picture, unless you set `distance` or `lookat`. The JSON block returns the `view` it used, ready for the next call, and lists in `out_of_view` the bodies that are too far away to frame. For a model with an orthographic camera, `distance` sets the zoom. `show_contacts` draws contact points and force arrows through translucent bodies; `contact_forces.arrow_m_per_N` is the drawn arrow length per newton. As in the MuJoCo viewer, geoms in groups 3 to 5 (often collision shapes) are not drawn.
 
 ## Configuration
 
