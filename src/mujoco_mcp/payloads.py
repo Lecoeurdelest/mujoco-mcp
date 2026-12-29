@@ -9,6 +9,7 @@ STATE_BLOCKS = ("qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies", "con
 DEFAULT_BLOCKS = ("qpos", "qvel", "ctrl", "sensors")
 MAX_CONTACTS_LISTED = 20
 BODY_VALUES = 10
+CONTACT_VALUES = 7
 
 
 def rounded(values, precision: int):
@@ -28,13 +29,17 @@ def check_blocks(include, allowed=STATE_BLOCKS, default=DEFAULT_BLOCKS) -> tuple
     return blocks
 
 
-def values_per_state(model, blocks) -> int:
+def fixed_values(model, blocks) -> int:
     sensors = model.nsensordata + 2 * model.nsensor
     sizes = {
         "qpos": model.nq, "qvel": model.nv, "ctrl": 2 * model.nu, "sensors": sensors, "sensors_raw": sensors,
-        "bodies": BODY_VALUES * (model.nbody - 1), "contacts": BODY_VALUES * MAX_CONTACTS_LISTED,
+        "bodies": BODY_VALUES * (model.nbody - 1),
     }
-    return sum(sizes[block] for block in set(blocks))
+    return sum(sizes.get(block, 0) for block in set(blocks))
+
+
+def contact_values(state: dict) -> int:
+    return CONTACT_VALUES * len(state["contacts"]["contacts"]) if "contacts" in state else 0
 
 
 def _sensors(session, data, precision: int, raw: bool) -> dict:
@@ -77,6 +82,11 @@ def _contacts(session, data, precision: int) -> dict:
     return {"ncon": int(data.ncon), "listed": len(items), "contacts": items}
 
 
+def _clamped(session, data, precision: int) -> dict:
+    clamped = session.controls.clamped(data.ctrl)
+    return {} if clamped is None else {"clamped_ctrl": rounded(clamped, precision)}
+
+
 def measurements(session, data, blocks, precision: int) -> dict:
     model = session.model
     out = {}
@@ -88,9 +98,7 @@ def measurements(session, data, blocks, precision: int) -> dict:
         out["ctrl"] = rounded(data.ctrl, precision)
         if np.any(session.ctrl_bias):
             out["commanded_ctrl"] = rounded(data.ctrl - session.ctrl_bias, precision)
-        clamped = session.controls.clamped(data.ctrl)
-        if clamped is not None:
-            out["clamped_ctrl"] = rounded(clamped, precision)
+        out.update(_clamped(session, data, precision))
     if "sensors" in blocks and model.nsensor:
         out["sensors"] = _sensors(session, data, precision, raw=False)
     if "sensors_raw" in blocks and model.nsensor:
@@ -116,6 +124,7 @@ def state_payload(session, include, precision: int) -> dict:
         "viewer_open": session.viewer_open,
         **health(session),
         **measurements(session, session.data, check_blocks(include), precision),
+        **_clamped(session, session.data, precision),
     }
 
 

@@ -10,24 +10,55 @@ MARGIN = 1.05
 MAX_LISTED = 20
 CORNERS = np.array(list(product((-1.0, 1.0), repeat=3)))
 SPHERE = np.concatenate([np.eye(3), -np.eye(3), CORNERS / np.sqrt(3)])
+UNSET_RGBA = (0.5, 0.5, 0.5, 1.0)
 
 
-def _moving_points(model, data, names: Names, option) -> tuple[np.ndarray, np.ndarray, list[str]]:
-    kind = model.geom_type
-    shown = (
-        (model.body_weldid[model.geom_bodyid] != 0)
-        & (kind != mujoco.mjtGeom.mjGEOM_PLANE)
-        & (kind != mujoco.mjtGeom.mjGEOM_HFIELD)
-        & (np.asarray(option.geomgroup)[np.clip(model.geom_group, 0, 5)] != 0)
-        & (model.geom_rgba[:, 3] > 0)
+def _visible(model, kind: str, groups) -> np.ndarray:
+    rgba, material, group = (getattr(model, f"{kind}_{field}") for field in ("rgba", "matid", "group"))
+    alpha = np.concatenate([model.mat_rgba[:, 3], np.ones(1)])[material]
+    own = (material < 0) | (rgba != UNSET_RGBA).any(axis=1)
+    shown = np.asarray(groups)[np.clip(group, 0, len(groups) - 1)] != 0
+    return shown & (np.where(own, rgba[:, 3], alpha) > 0)
+
+
+def _site_boxes(model) -> np.ndarray:
+    kind, size = model.site_type[:, None], model.site_size
+    radius = np.repeat(size[:, :1], 3, axis=1)
+    length = np.zeros_like(size)
+    length[:, 2] = size[:, 1]
+    shapes = mujoco.mjtGeom
+    return np.select(
+        [kind == shapes.mjGEOM_SPHERE, kind == shapes.mjGEOM_CAPSULE, kind == shapes.mjGEOM_CYLINDER],
+        [radius, radius + length, radius * (1.0, 1.0, 0.0) + length],
+        size,
     )
-    geoms = np.flatnonzero(shown)
+
+
+def _corners(positions, rotations, centers, sizes) -> np.ndarray:
+    local = centers[:, None] + CORNERS * sizes[:, None]
+    return (positions[:, None] + local @ rotations.reshape(-1, 3, 3).transpose(0, 2, 1)).reshape(-1, 3)
+
+
+def _moving_points(model, data, names: Names, option, scene) -> tuple[np.ndarray, np.ndarray, list[str]]:
+    moving = (model.body_weldid != 0) | (model.body_mocapid[model.body_rootid] >= 0)
+    kind = model.geom_type
+    solid = (kind != mujoco.mjtGeom.mjGEOM_PLANE) & (kind != mujoco.mjtGeom.mjGEOM_HFIELD)
+    geoms = np.flatnonzero(moving[model.geom_bodyid] & solid & _visible(model, "geom", option.geomgroup))
+    sites = np.flatnonzero(moving[model.site_bodyid] & _visible(model, "site", option.sitegroup))
     box = model.geom_aabb[geoms]
-    local = box[:, None, :3] + CORNERS * box[:, None, 3:]
-    rotation = data.geom_xmat[geoms].reshape(-1, 3, 3)
-    points = [(data.geom_xpos[geoms][:, None] + local @ rotation.transpose(0, 2, 1)).reshape(-1, 3)]
-    owners = [np.repeat(model.geom_bodyid[geoms], len(CORNERS))]
-    for flex in range(model.nflex):
+    points = [
+        _corners(data.geom_xpos[geoms], data.geom_xmat[geoms], box[:, :3], box[:, 3:]),
+        _corners(data.site_xpos[sites], data.site_xmat[sites], np.zeros((sites.size, 3)), _site_boxes(model)[sites]),
+    ]
+    owners = [np.repeat(model.geom_bodyid[geoms], len(CORNERS)), np.repeat(model.site_bodyid[sites], len(CORNERS))]
+    for skin in np.flatnonzero(_visible(model, "skin", option.skingroup)):
+        first, bones = model.skin_boneadr[skin], model.skin_bonenum[skin]
+        bodies = np.repeat(model.skin_bonebodyid[first : first + bones], model.skin_bonevertnum[first : first + bones])
+        start = model.skin_bonevertadr[first]
+        vertices = scene.skinvertadr[skin] + model.skin_bonevertid[start : start + bodies.size]
+        points.append(scene.skinvert.reshape(-1, 3)[vertices][moving[bodies]].astype(float))
+        owners.append(bodies[moving[bodies]])
+    for flex in np.flatnonzero(_visible(model, "flex", option.flexgroup)):
         first, count = int(model.flex_vertadr[flex]), int(model.flex_vertnum[flex])
         points.append(data.flexvert_xpos[first : first + count])
         owners.append(np.full(count, model.nbody + flex))
@@ -36,60 +67,103 @@ def _moving_points(model, data, names: Names, option) -> tuple[np.ndarray, np.nd
     return points[finite], owners[finite], [*names.all("body"), *names.all("flex")]
 
 
+class Lens:
+    def __init__(self, scene, aspect: float):
+        left, right = scene.camera
+        self.position = (np.asarray(left.pos, dtype=float) + right.pos) / 2
+        self.forward = np.array(left.forward, dtype=float)
+        self.up = np.array(left.up, dtype=float)
+        self.near, self.far = float(left.frustum_near), float(left.frustum_far)
+        self.orthographic = bool(left.orthographic)
+        unit = 1.0 if self.orthographic else self.near
+        self.half_height = (left.frustum_top - left.frustum_bottom) / unit / 2
+        self.middle = np.array([left.frustum_center, (left.frustum_top + left.frustum_bottom) / 2]) / unit
+        self.aspect = aspect
+
+    def measure(self, points: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        offset = points - self.position
+        depth = offset @ self.forward
+        scale = np.ones_like(depth) if self.orthographic else depth
+        half = self.half_height * scale
+        across = offset @ np.cross(self.forward, self.up) - self.middle[0] * scale
+        inside = (
+            (depth > self.near) & (depth < self.far)
+            & (np.abs(offset @ self.up - self.middle[1] * scale) <= half)
+            & (np.abs(across) <= half * self.aspect)
+        )
+        return inside, depth, half
+
+    def contains(self, points: np.ndarray) -> np.ndarray:
+        return self.measure(points)[0]
+
+
 class FreeCamera:
-    def __init__(self, model, aspect: float, azimuth=None, elevation=None, distance=None, lookat=None):
+    def __init__(self, model, azimuth=None, elevation=None, distance=None, lookat=None):
         self.view = view = mujoco.MjvCamera()
         mujoco.mjv_defaultFreeCamera(model, view)
-        for name, value in (("azimuth", azimuth), ("elevation", elevation), ("distance", distance)):
+        self._standard = float(view.distance)
+        for name, value in (("azimuth", azimuth), ("elevation", elevation)):
             if value is not None:
                 setattr(view, name, value)
-        if lookat is not None:
-            view.lookat[:] = lookat
-        self._fixed = distance is not None or lookat is not None
-        self._half_height = np.radians(model.vis.global_.fovy) / 2
-        self._half_width = np.arctan(np.tan(self._half_height) * aspect)
-        self._clip = np.array([model.vis.map.znear, model.vis.map.zfar]) * model.stat.extent
-        self._orthographic = bool(model.vis.global_.orthographic)
+        self._distance, self._lookat = distance, lookat
 
-    def _inside(self, points: np.ndarray) -> np.ndarray:
-        azimuth, elevation = np.radians([self.view.azimuth, self.view.elevation])
+    def _aim(self, radius: float = 0.0) -> None:
+        view, lens = self.view, self.lens
+        azimuth, elevation = np.radians([view.azimuth, view.elevation])
         level = np.array([np.cos(azimuth), np.sin(azimuth), 0.0])
         vertical = np.array([0.0, 0.0, 1.0])
-        forward = np.cos(elevation) * level + np.sin(elevation) * vertical
-        up = np.cos(elevation) * vertical - np.sin(elevation) * level
-        offset = points - self.view.lookat + self.view.distance * forward
-        depth = offset @ forward
-        return (
-            (depth > self._clip[0])
-            & (depth < self._clip[1])
-            & (np.abs(offset @ up) <= depth * np.tan(self._half_height))
-            & (np.abs(offset @ np.cross(forward, up)) <= depth * np.tan(self._half_width))
-        )
+        lens.forward = np.cos(elevation) * level + np.sin(elevation) * vertical
+        lens.up = np.cos(elevation) * vertical - np.sin(elevation) * level
+        back = float(view.distance)
+        if lens.orthographic:
+            lens.half_height = self._half_height * back / self._standard
+            back = max(self._back, MARGIN * (radius + self._near))
+        lens.position = view.lookat - back * lens.forward
+        lens.near = self._near if back - radius > self._near else (back - radius) / 2
+        lens.far = self._far if back + radius < self._far else 2 * (back + radius)
 
-    def _fit(self, points: np.ndarray, narrow: float) -> None:
+    def _fit(self, points: np.ndarray) -> None:
         middle = (points.min(axis=0) + points.max(axis=0)) / 2
+        radius = max(float(np.linalg.norm(points - middle, axis=1).max()), self._near * 1e-3)
         self.view.lookat[:] = middle
-        self.view.distance = MARGIN * float(np.linalg.norm(points - middle, axis=1).max()) / narrow
+        self.view.distance = MARGIN * radius / self._narrow
+        self._aim(radius)
 
-    def follow(self, model, data, names: Names, option) -> list[str]:
-        if self._fixed or self._orthographic:
+    def follow(self, model, data, names: Names, option, scene, aspect: float) -> list[str]:
+        view = self.view
+        self.lens = lens = Lens(scene, aspect)
+        self._near, self._far, self._half_height = lens.near, lens.far, lens.half_height
+        self._back = float(np.linalg.norm(lens.position - view.lookat))
+        width = lens.half_height * min(1.0, aspect)
+        self._narrow = width / self._standard if lens.orthographic else float(np.sin(np.arctan(width)))
+        if self._distance is not None or self._lookat is not None:
+            view.distance = self._standard if self._distance is None else self._distance
+            view.lookat[:] = view.lookat if self._lookat is None else self._lookat
+            self._aim(view.distance * self._narrow / MARGIN)
             return []
-        points, owners, labels = _moving_points(model, data, names, option)
-        if not points.size or self._inside(points).all():
+        self._aim()
+        points, owners, labels = _moving_points(model, data, names, option, scene)
+        if not points.size or lens.contains(points).all():
             return []
-        narrow = np.sin(min(self._half_height, self._half_width))
-        center, radius = self.view.lookat.copy(), self.view.distance * narrow
-        reach = radius * min(REACH, self._clip[1] / self.view.distance / 3)
-        near = np.linalg.norm(points - center, axis=1) <= reach
+        center, radius = view.lookat.copy(), view.distance * self._narrow
+        near = np.linalg.norm(points - center, axis=1) <= REACH * radius
         if not near.any():
-            near = np.linalg.norm(points - np.median(points, axis=0), axis=1) <= reach
-            near = near if near.any() else owners == owners[0]
-            self._fit(points[near], narrow)
-        elif not self._inside(points[near]).all():
-            self._fit(np.concatenate([points[near], center + radius * SPHERE]), narrow)
-        hidden = np.setdiff1d(owners, owners[self._inside(points)])
+            near = np.linalg.norm(points - np.median(points, axis=0), axis=1) <= REACH * radius
+            self._fit(points[near if near.any() else owners == owners[0]])
+        elif not lens.contains(points[near]).all():
+            self._fit(np.concatenate([points[near], center + radius * SPHERE]))
+        hidden = np.setdiff1d(owners, owners[lens.contains(points)])
         listed = [labels[i] for i in hidden[:MAX_LISTED]]
         return listed + ([f"and {hidden.size - MAX_LISTED} more"] if hidden.size > MAX_LISTED else [])
+
+    def apply(self, scene) -> None:
+        lens = self.lens
+        for eye in scene.camera:
+            half = lens.half_height * (1.0 if lens.orthographic else lens.near)
+            eye.frustum_near, eye.frustum_far = lens.near, lens.far
+            eye.frustum_bottom, eye.frustum_top = -half, half
+            if lens.orthographic:
+                eye.pos[:] = lens.position
 
     def describe(self) -> dict:
         view = self.view

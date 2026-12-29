@@ -18,12 +18,13 @@ from . import experiments as E
 from . import payloads as P
 from . import render as R
 from .calls import Server, clean_text, is_busy
+from .cancellation import check_cancelled
 from .contact import ContactLoad, guarded_step
 from .framing import FreeCamera
 from .rollout import MAX_CANDIDATES, MAX_TOTAL_STEPS, rollout
 from .sessions import SessionRegistry, SimSession, check_session_id, session_limit
 from .stepping import (
-    ENGINE_ERROR, Failure, SimState, advance, advice, attempt, capture, check_cancelled, refresh, warning_counts,
+    ENGINE_ERROR, Failure, SimState, advance, advice, attempt, capture, refresh, warning_counts,
 )
 from .viewer import ViewerController
 
@@ -56,7 +57,8 @@ mcp = Server(
         "Use mujoco_rollout to compare many candidate control sequences in one call without changing the session. "
         "Use mujoco_render to see the scene as an image; it needs no viewer. "
         "A failed or cancelled call leaves its session unchanged, except that stepping into an instability "
-        "holds the last good state and sets runtime_error. If a call times out on your side it may still finish: "
+        "holds the last good state and sets runtime_error. A call that finished before its cancellation arrived "
+        "returns its normal result. If a call times out on your side it may still finish: "
         "compare steps_taken from mujoco_get_state before repeating it. "
         "Save provenance, snapshots and returned traces in your own application."
     ),
@@ -226,11 +228,10 @@ def _play(session, nsteps: int) -> None:
 VIEWER = ViewerController(_play)
 
 
-def _check_reply_size(session, blocks, count: int, extra: int, unit: str, remedy: str) -> None:
-    size = count * (P.values_per_state(session.model, blocks) + extra)
+def _check_reply_size(size: int, items: str, remedy: str) -> None:
     if size > MAX_REPLY_VALUES:
         raise ValueError(
-            f"The reply would hold about {size} numbers for {count} {unit}; the limit is {MAX_REPLY_VALUES}. {remedy}"
+            f"The reply would hold about {size} numbers for {items}; the limit is {MAX_REPLY_VALUES}. {remedy}"
         )
 
 
@@ -290,9 +291,11 @@ def mujoco_model_info(session_id: str) -> dict:
     Returns JSON: {session_id, source, sizes, options: {timestep, gravity, integrator},
     joints: [{name, type, range|null, qpos_adr, dof_adr}],
     actuators: [{name, type (motor, position, velocity, ...), target_type, target, ctrlrange|null, gear,
-    kp/kv/gain, forcerange}], where ctrl of a motor is force/torque, of a position or velocity servo its setpoint,
-    sensors: [{name, type, dim}], bodies: [names], geoms: [{name, body, priority, condim, friction}],
-    contact_pairs: [{name, geom1, geom2, friction}], mocap_bodies: [names], cameras: [names], keyframes: [names]}.
+    kp/kv/ki/gain, forcerange}], sensors: [{name, type, dim}], bodies: [names],
+    geoms: [{name, body, priority, condim, friction}], contact_pairs: [{name, geom1, geom2, friction}],
+    mocap_bodies: [names], cameras: [names], keyframes: [names]}.
+    ctrl of a motor is force or torque, of a position or velocity servo its setpoint; where the type does not
+    say what ctrl means, input does. An actuator with several controls has ctrl_inputs instead of ctrlrange.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
@@ -596,14 +599,14 @@ def mujoco_step_guarded(
         frames = 1 + (nsteps + record_every - 1) // record_every if record_every else 0
         if frames > MAX_FRAMES:
             raise ValueError(f"Trace is limited to {MAX_FRAMES} frames, not {frames}; increase record_every")
-        _check_reply_size(
-            session, blocks, frames, FRAME_VALUES, "frames",
-            "Increase record_every, lower nsteps, or choose fewer blocks with trace_include.",
-        )
+        per_frame = FRAME_VALUES + P.fixed_values(session.model, blocks)
+        shorten = "Increase record_every, lower nsteps, or choose fewer blocks with trace_include."
+        _check_reply_size(frames * per_frame, f"{frames} frames", shorten)
         load = ContactLoad(session.model, session.names, body_name)
-        trace, first = [], session.steps_taken
+        trace, first, listed = [], session.steps_taken, 0
 
         def record(wrench, peak, executed):
+            nonlocal listed
             session.steps_taken = first + executed
             trace.append({
                 "time": P.rounded(session.data.time, precision),
@@ -611,6 +614,9 @@ def mujoco_step_guarded(
                 **P.measurements(session, session.data, blocks, precision),
                 "wrench": wrench, "peak_force_N": peak, "guard_triggered": peak > force_limit,
             })
+            listed += P.contact_values(trace[-1])
+            size = len(trace) * per_frame + listed
+            _check_reply_size(size, f"the first {len(trace)} of {frames} frames", f"Nothing was changed. {shorten}")
 
         with session.transaction():
             if ctrl is not None:
@@ -673,8 +679,8 @@ def mujoco_configure_experiment(session_id: str, config: E.ExperimentConfig) -> 
     physical state and force guarding remain raw. Missing options return to model
     defaults. Repeating the same config reproduces initial conditions. metadata
     stores caller tags such as trial_id/param_version, without enforcing policy.
-    Returns {state, provenance}; notes lists contacts where a requested friction has
-    no effect because the other geom's larger or higher-priority value wins.
+    Returns {state, provenance}; notes lists requested frictions that have no effect on
+    some contacts and why, e.g. the other geom's larger or higher-priority value wins.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
@@ -771,9 +777,9 @@ def mujoco_rollout(
         total = hold_steps * sum(len(c) for c in candidates)
         if total > MAX_TOTAL_STEPS:
             raise ValueError(f"Rollout needs {total} physics steps; the limit is {MAX_TOTAL_STEPS}")
-        _check_reply_size(
-            session, blocks, len(candidates), 0, "candidates", "Send fewer candidates or choose fewer include blocks.",
-        )
+        size, items = len(candidates) * P.fixed_values(session.model, blocks), f"{len(candidates)} candidates"
+        shorten = "Send fewer candidates or choose fewer include blocks."
+        _check_reply_size(size, items, shorten)
         sequences = []
         for candidate in candidates:
             current, sequence = session.data.ctrl, []
@@ -786,6 +792,7 @@ def mujoco_rollout(
             return {"time": P.rounded(data.time, precision), **P.measurements(session, data, blocks, precision)}
 
         results = rollout(session.model, session.data, sequences, hold_steps, summarize)
+        _check_reply_size(size + sum(map(P.contact_values, results)), items, shorten)
         for result, sequence in zip(results, sequences):
             clamped = [i for i, ctrl in enumerate(sequence) if session.controls.clamped(ctrl) is not None]
             if clamped:
@@ -807,7 +814,9 @@ def mujoco_render(
     height: Annotated[int, Field(ge=16, le=1080)] = 480,
     azimuth: Annotated[float | None, Field(description="Free camera azimuth, degrees")] = None,
     elevation: Annotated[float | None, Field(description="Free camera elevation, degrees; negative looks down")] = None,
-    distance: Annotated[float | None, Field(gt=0, description="Free camera distance to lookat, meters")] = None,
+    distance: Annotated[float | None, Field(
+        gt=0, description="Free camera distance to lookat, meters; sets the zoom if the model is orthographic"
+    )] = None,
     lookat: Annotated[
         list[float] | None, Field(min_length=3, max_length=3, description="Free camera target [x,y,z], meters")
     ] = None,
@@ -820,7 +829,7 @@ def mujoco_render(
     Use to check scene layout, robot pose or contacts visually; read numbers from mujoco_get_state.
     The free camera frames the model and follows its moving bodies unless distance or lookat is given.
     The JSON block returns the view used (azimuth, elevation, distance, lookat) for the next call,
-    out_of_view (bodies too far away to frame), and with show_contacts the arrow scale in m per N.
+    out_of_view (bodies too far away to frame), and with show_contacts the drawn arrow length in m per N.
     """
     session = REGISTRY.get(session_id)
     orbit = {"azimuth": azimuth, "elevation": elevation, "distance": distance, "lookat": lookat}
@@ -828,7 +837,7 @@ def mujoco_render(
         raise ValueError("Free camera parameters must be finite")
     with session.lock:
         if camera is None:
-            view = FreeCamera(session.model, width / height, **orbit)
+            view = FreeCamera(session.model, **orbit)
         elif any(v is not None for v in orbit.values()):
             raise ValueError("azimuth, elevation, distance and lookat apply only when camera is omitted")
         else:
@@ -841,12 +850,18 @@ def mujoco_render(
     return meta, ImageContent(type="image", data=base64.b64encode(png).decode(), mimeType="image/png")
 
 
+def _port(text: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,5}", text) or int(text) > 65535:
+        raise argparse.ArgumentTypeError(f"'{text}' must be a whole number from 0 to 65535")
+    return int(text)
+
+
 def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="mujoco-mcp", description="MuJoCo MCP server")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
     parser.add_argument("--host", help="HTTP listen address (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, help="HTTP port (default: 8000)")
+    parser.add_argument("--port", type=_port, help="HTTP port (default: 8000)")
     parser.add_argument("--allowed-host", action="append", type=transport.host_name, metavar="NAME",
                         help="Extra Host/Origin name accepted over HTTP, without port (repeatable)")
     startup = parser.add_mutually_exclusive_group()
@@ -864,6 +879,9 @@ def _arguments() -> argparse.Namespace:
         parser.error("--play requires --viewer")
     if args.session_id is not None and not (args.sample or args.model or args.viewer):
         parser.error("--session-id: only used with --sample, --model or --viewer")
+    for flag, value in {"--model": args.model, "--session-id": args.session_id, "--host": args.host}.items():
+        if value is not None and not value.strip():
+            parser.error(f"{flag}: the value is empty")
     args.session_id = args.session_id or "main"
     args.host = args.host or "127.0.0.1"
     args.port = 8000 if args.port is None else args.port
@@ -898,7 +916,7 @@ def main() -> None:
         if args.sample or args.model or args.viewer:
             _preload(args)
         if args.transport == "stdio":
-            mcp.run()
+            transport.run_stdio(mcp)
         else:
             transport.run_http(mcp, args.host, args.port, args.allowed_host or [])
         code = 0

@@ -13,8 +13,9 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
+from .cancellation import check_cancelled
 from .friction import friction_notes
-from .stepping import STATE_SPEC, SimState, advice, attempt, can_sleep, capture, refresh
+from .stepping import STATE_SPEC, SimState, SleepState, advice, attempt, can_sleep, capture, refresh
 
 SNAPSHOT_SCHEMA = 2
 METADATA_BYTES = 16384
@@ -25,8 +26,9 @@ class ExperimentConfig(BaseModel):
     seed: int = Field(default=0, ge=0, le=2**32 - 1, description="Seed for initial joint and observation noise")
     geom_friction: dict[str, list[float]] = Field(
         default_factory=dict,
-        description="Geom -> [sliding, torsional, rolling], all nonnegative. A contact uses the larger value of "
-                    "its two geoms, so set both, or a pair_friction")
+        description="Geom -> [sliding, torsional, rolling], all nonnegative; torsional counts from condim 4 and "
+                    "rolling at condim 6. A contact uses the larger value of its two geoms, so set both, or a "
+                    "pair_friction")
     pair_friction: dict[str, list[float]] = Field(
         default_factory=dict,
         description="Explicit contact pair -> [sliding1, sliding2, torsional, rolling1, rolling2], all nonnegative")
@@ -51,6 +53,13 @@ class ExperimentConfig(BaseModel):
         description="Caller-owned string tags, e.g. trial_id, code_commit, param_version; at most 16 KiB of UTF-8")
 
 
+class SavedSleep(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    tree_asleep: list[int]
+    qacc_smooth: list[float]
+    sensordata: list[float]
+
+
 class Snapshot(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     schema_version: int = 1
@@ -59,7 +68,7 @@ class Snapshot(BaseModel):
     experiment_hash: str
     state_spec: int
     state: list[float]
-    tree_asleep: list[int] | None = None
+    sleep: SavedSleep | None = None
     steps_taken: int = Field(ge=0)
     state_revision: int = Field(ge=0)
     guard_triggered: bool
@@ -84,7 +93,14 @@ def canonical(config: ExperimentConfig) -> dict:
     return {**values, "wrench_force_noise_std": values["wrench_force_noise_std"] or 0}
 
 
-UNCONFIGURED_HASHES = {digest({}), digest(canonical(ExperimentConfig()))}
+def _config_hashes(config: ExperimentConfig | None) -> set[str]:
+    config = config or ExperimentConfig()
+    exact, sigma = canonical(config), config.wrench_force_noise_std
+    hashes = {
+        digest({**values, "wrench_force_noise_std": spelling})
+        for values in (exact, config.model_dump()) for spelling in (sigma or 0, float(sigma))
+    }
+    return hashes | {digest({})} if exact == canonical(ExperimentConfig()) else hashes
 
 
 def model_hash(model) -> str:
@@ -173,12 +189,17 @@ def configure(session, config: ExperimentConfig) -> list[str]:
     candidate.ctrl[:] += bias
     previous = m.geom_friction.copy(), m.pair_friction.copy()
     m.geom_friction[:], m.pair_friction[:] = friction, pair_friction
-    reason = attempt(lambda: refresh(m, candidate), candidate, 0)
-    if reason:
+    try:
+        reason = attempt(lambda: refresh(m, candidate), candidate, 0)
+        if reason:
+            raise ValueError(f"Configured initial state is unstable ({reason}). {advice(m, reason)}")
+        check_cancelled()
+    except BaseException:
         m.geom_friction[:], m.pair_friction[:] = previous
-        raise ValueError(f"Configured initial state is unstable ({reason}). {advice(m, reason)}")
+        raise
     mujoco.mj_copyData(session.data, m, candidate)
     session.ctrl_bias = bias
+    session.config = config
     session.experiment = canonical(config)
     session.experiment_start = capture(m, candidate)
     session.steps_taken = session.state_revision = 0
@@ -201,12 +222,13 @@ def snapshot(session) -> dict:
     if session.running:
         raise ValueError("Pause before taking a snapshot")
     state = capture(session.model, session.data)
-    if not np.all(np.isfinite(state.vector)):
+    sleep = vars(state.sleep) if state.sleep else {}
+    if not all(np.isfinite(values).all() for values in (state.vector, *sleep.values())):
         raise ValueError("The session state is not finite, so it cannot be saved; call mujoco_reset first")
     saved = Snapshot(
         schema_version=SNAPSHOT_SCHEMA, mujoco_version=mujoco.__version__, model_hash=model_hash(session.model),
         experiment_hash=digest(session.experiment), state_spec=STATE_SPEC, state=state.vector.tolist(),
-        tree_asleep=None if state.asleep is None else state.asleep.tolist(),
+        sleep=SavedSleep(**{name: values.tolist() for name, values in sleep.items()}) if sleep else None,
         steps_taken=session.steps_taken, state_revision=session.state_revision,
         guard_triggered=session.guard_triggered, runtime_error=session.runtime_error,
     )
@@ -227,8 +249,7 @@ def _saved_state(session, saved: Snapshot) -> SimState:
             f"Snapshot was taken with MuJoCo {saved.mujoco_version}, but this server runs {mujoco.__version__}; "
             "restore it with the same version."
         )
-    current = digest(session.experiment)
-    if saved.experiment_hash != current and not {saved.experiment_hash, current} <= UNCONFIGURED_HASHES:
+    if saved.experiment_hash not in _config_hashes(session.config):
         raise ValueError(
             "Snapshot experiment configuration does not match this session. Apply the config it was taken with, "
             "metadata included, using mujoco_configure_experiment, then restore."
@@ -240,13 +261,16 @@ def _saved_state(session, saved: Snapshot) -> SimState:
         )
     model = session.model
     vector = _vector(saved.state, mujoco.mj_stateSize(model, STATE_SPEC), "snapshot state")
-    if saved.tree_asleep is None or not can_sleep(model):
+    if saved.sleep is None or not can_sleep(model):
         return SimState(vector)
-    asleep = np.asarray(saved.tree_asleep, dtype=np.int32)
+    asleep = np.asarray(saved.sleep.tree_asleep, dtype=np.int32)
     resting = np.flatnonzero(asleep >= 0)
     if asleep.shape != (model.ntree,) or not np.array_equal(np.sort(asleep[resting]), resting):
         raise ValueError("Snapshot tree_asleep does not fit this model")
-    return SimState(vector, asleep)
+    return SimState(vector, SleepState(
+        asleep, _vector(saved.sleep.qacc_smooth, model.nv, "snapshot qacc_smooth"),
+        _vector(saved.sleep.sensordata, model.nsensordata, "snapshot sensordata"),
+    ))
 
 
 def restore_snapshot(session, saved: Snapshot) -> None:
@@ -257,7 +281,7 @@ def restore_snapshot(session, saved: Snapshot) -> None:
         reason = session.load(state)
         if reason:
             raise ValueError(f"Snapshot produced an unstable state ({reason}). {advice(session.model, reason)}")
-    session.steps_taken, session.state_revision = saved.steps_taken, saved.state_revision
-    session.guard_triggered, session.runtime_error = saved.guard_triggered, saved.runtime_error
-    session.engine_warning = None
-    session.run_generation += 1
+        session.steps_taken, session.state_revision = saved.steps_taken, saved.state_revision
+        session.guard_triggered, session.runtime_error = saved.guard_triggered, saved.runtime_error
+        session.engine_warning = None
+        session.run_generation += 1

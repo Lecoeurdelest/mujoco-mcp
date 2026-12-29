@@ -5,7 +5,9 @@ import threading
 import time
 from collections.abc import Callable
 
-from .display import has_window_system, offscreen_backend
+import numpy as np
+
+from .display import WINDOWS, has_window_system, offscreen_backend
 from .sessions import SimSession
 from .stepping import refresh
 
@@ -85,12 +87,11 @@ class ViewerController:
                     "or start the server on a machine with a desktop session."
                 )
             with session.lock:
-                warmstart = session.data.qacc_warmstart.copy()
                 deadline = time.monotonic() + 3
-                try:
+                with session.unchanged_data():
                     while True:
                         try:
-                            handle = _launch(session)
+                            handle = WINDOWS.show(lambda: _launch(session))
                             break
                         except RuntimeError as exc:
                             # close() requests native teardown asynchronously. Wait
@@ -103,15 +104,13 @@ class ViewerController:
                                 "On macOS, launch the server with ./start.sh or "
                                 "mjpython -m mujoco_mcp.server."
                             ) from exc
-                finally:
-                    session.data.qacc_warmstart[:] = warmstart
                 session.viewer_open = True
                 session.running = False
             self._session = session
             self._stop = threading.Event()
             self._thread = threading.Thread(
                 target=self._run,
-                args=(session, handle, self._stop),
+                args=(session, handle, self._stop, session.data.xfrc_applied.copy()),
                 name=f"mujoco-viewer-{session.session_id}",
                 daemon=True,
             )
@@ -131,7 +130,9 @@ class ViewerController:
             self._thread = None
             self._session = None
 
-    def _run(self, session, handle, stop) -> None:
+    def _run(self, session, handle, stop, applied) -> None:
+        data = session.data
+        shown = applied
         previous = time.monotonic()
         credit = step_cost = 0.0
         generation = -1
@@ -163,8 +164,13 @@ class ViewerController:
                             credit = max(0.0, credit - nsteps * timestep)
                     else:
                         credit = 0.0
+                    if not np.array_equal(data.xfrc_applied, shown):
+                        applied = data.xfrc_applied.copy()
+                    data.xfrc_applied[:] = 0
                     # MuJoCo does not touch shared model/data outside sync.
                     handle.sync()
+                    data.xfrc_applied[:] += applied
+                    shown = data.xfrc_applied.copy()
                 stop.wait(max(0.0, 1 / 60 - (time.monotonic() - tick)))
         except Exception as exc:
             with session.lock:
@@ -172,12 +178,11 @@ class ViewerController:
             logger.exception("Viewer stopped for %s", session.session_id)
         finally:
             try:
-                handle.close()
+                WINDOWS.close(handle)
             finally:
                 with session.lock:
                     session.viewer_open = False
                     session.running = False
-                    # A mouse drag leaves its last force in xfrc_applied.
-                    if session.data.xfrc_applied.any():
-                        session.data.xfrc_applied[:] = 0
-                        refresh(session.model, session.data)
+                    if np.array_equal(data.xfrc_applied, shown) and not np.array_equal(shown, applied):
+                        data.xfrc_applied[:] = applied
+                        refresh(session.model, data)

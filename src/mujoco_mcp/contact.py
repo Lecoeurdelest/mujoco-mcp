@@ -3,13 +3,15 @@
 import mujoco
 import numpy as np
 
+from .cancellation import check_cancelled
 from .names import Names
-from .stepping import (
-    Failure, attempt, awake_view, can_sleep, capture, check_cancelled, refresh, sleeping, warning_counts,
-)
+from .stepping import Failure, attempt, awake_view, can_sleep, capture, refresh, sleeping, warning_counts
 
 
-def _flex_bodies(model, flex: int) -> np.ndarray:
+NOTHING = np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3))
+
+
+def flex_bodies(model, flex: int) -> np.ndarray:
     parts = []
     for kind in ("vert", "node"):
         first, count = (int(getattr(model, f"flex_{kind}{field}")[flex]) for field in ("adr", "num"))
@@ -32,16 +34,21 @@ class ContactLoad:
         self._inside = np.append(bodies[model.geom_bodyid], False)
         self._soft_inside = np.zeros(model.nflex + 1, dtype=bool)
         for flex in range(model.nflex):
-            self._soft_inside[flex] = bodies[_flex_bodies(model, flex)].any()
-        self._geom_tree = model.body_treeid[model.geom_bodyid] if can_sleep(model) else None
+            self._soft_inside[flex] = bodies[flex_bodies(model, flex)].any()
+        if can_sleep(model):
+            self._geom_tree = model.body_treeid[model.geom_bodyid]
+            widths = np.diff(np.concatenate([model.jnt_qposadr, [model.nq]]))
+            self._qpos_tree = np.repeat(model.dof_treeid[model.jnt_dofadr], widths)
         self._view = self._resting_key = self._resting = None
 
     def measure(self, data) -> dict:
         if not sleeping(self._model, data):
             magnitudes, forces, torques = self._external(data)
         else:
-            at_rest = np.append(data.tree_asleep >= 0, True)[self._geom_tree]
-            key = at_rest.tobytes() + data.mocap_pos.tobytes() + data.mocap_quat.tobytes()
+            asleep = np.append(data.tree_asleep >= 0, True)
+            at_rest = asleep[self._geom_tree]
+            placed = data.qpos[asleep[self._qpos_tree]], data.mocap_pos, data.mocap_quat
+            key = b"".join(values.tobytes() for values in (asleep, *placed))
             if key != self._resting_key:
                 self._view = awake_view(self._model, data, self._view)
                 self._resting = self._external(self._view, at_rest, True)
@@ -58,6 +65,8 @@ class ContactLoad:
         }
 
     def _external(self, data, at_rest=None, resting=False):
+        if not data.ncon:
+            return NOTHING
         contacts = data.contact
         geoms = contacts.geom.reshape(-1, 2)
         soft = geoms < 0
@@ -88,7 +97,6 @@ class RungeKuttaStages:
         model, stage = self._model, self._stage
         half = 0.5 * model.opt.timestep
         mujoco.mj_copyData(stage, model, data)
-        stage.qacc_warmstart[:] = data.qacc
         velocity, acceleration, activation = data.qvel.copy(), data.qacc.copy(), data.act_dot.copy()
         peak = 0.0
         for _ in range(2):

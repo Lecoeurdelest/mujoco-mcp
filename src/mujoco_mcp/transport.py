@@ -8,9 +8,11 @@ import sys
 import threading
 from argparse import ArgumentTypeError
 from collections.abc import Callable
+from io import TextIOWrapper
 
 import anyio
 import uvicorn
+from mcp.server.stdio import stdio_server
 from mcp.server.transport_security import TransportSecuritySettings
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -62,6 +64,16 @@ class _HttpServer(uvicorn.Server):
         deadline = threading.Timer(STOP_SECONDS, signal.raise_signal, [sig])
         deadline.daemon = True
         deadline.start()
+
+
+async def _serve_stdio(server) -> None:
+    stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
+    async with stdio_server(stdin=stdin) as (incoming, outgoing):
+        await server.run(incoming, outgoing, server.create_initialization_options())
+
+
+def run_stdio(mcp) -> None:
+    anyio.run(_serve_stdio, mcp._mcp_server)
 
 
 def run_http(mcp, host: str, port: int, allowed_hosts: list[str]) -> None:

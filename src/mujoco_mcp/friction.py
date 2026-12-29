@@ -1,18 +1,24 @@
 import mujoco
 import numpy as np
 
+from .contact import flex_bodies
 from .names import Names
 
 MAX_PARTNERS = 3
 MAX_NOTES = 10
+REMEDIES = {
+    "geom": "Set geom_friction of the other geom too.",
+    "flex": "The friction of a flex can only be changed in the model.",
+}
 
 
-def _overruling(model, geom: int) -> np.ndarray:
+def _geom_partners(model, geom: int) -> np.ndarray:
     body = model.geom_bodyid
     weld = model.body_weldid[body]
     parent = model.body_weldid[model.body_parentid[weld]]
+    moving = model.body_treeid[body] >= 0
     touches = (model.geom_contype & model.geom_conaffinity[geom]) | (model.geom_conaffinity & model.geom_contype[geom])
-    partners = (touches != 0) & (weld != weld[geom])
+    partners = (touches != 0) & (weld != weld[geom]) & (moving | moving[geom])
     if not model.opt.disableflags & int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT):
         family = (weld != 0) & (weld[geom] != 0) & ((weld == parent[geom]) | (parent == weld[geom]))
         partners &= ~family
@@ -20,43 +26,87 @@ def _overruling(model, geom: int) -> np.ndarray:
     partners &= ~np.isin(signature, model.exclude_signature)
     partners[model.pair_geom2[model.pair_geom1 == geom]] = False
     partners[model.pair_geom1[model.pair_geom2 == geom]] = False
-    priority, condim = model.geom_priority, model.geom_condim
-    shared = np.maximum(condim, condim[geom])
-    used = np.stack([shared >= 3, shared >= 4, shared >= 6], axis=1)
-    larger = (used & (model.geom_friction > model.geom_friction[geom])).any(axis=1)
-    return np.flatnonzero(partners & ((priority > priority[geom]) | (larger & (priority == priority[geom]))))
+    return np.flatnonzero(partners)
+
+
+def _flex_partners(model, geom: int) -> np.ndarray:
+    body = model.geom_bodyid[geom]
+    touches = (model.flex_contype & model.geom_conaffinity[geom]) | (model.flex_conaffinity & model.geom_contype[geom])
+    partners = []
+    for flex in np.flatnonzero(touches):
+        bodies = flex_bodies(model, flex)
+        moving = model.body_treeid[body] >= 0 or (model.body_treeid[bodies] >= 0).any()
+        if moving and (model.body_weldid[bodies] != model.body_weldid[body]).any():
+            partners.append(flex)
+    return np.array(partners, dtype=int)
+
+
+def _compare(model, geom: int, kind: str, partners: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    fields = ("priority", "condim", "friction")
+    priority, condim, friction = (getattr(model, f"{kind}_{field}")[partners] for field in fields)
+    own_condim, own_friction = model.geom_condim[geom], model.geom_friction[geom]
+    lower, higher = priority < model.geom_priority[geom], priority > model.geom_priority[geom]
+    dim = np.select([lower, higher], [own_condim, condim], np.maximum(condim, own_condim))
+    mixed = np.select([lower[:, None], higher[:, None]], [own_friction, friction], np.maximum(friction, own_friction))
+    used = dim[:, None] >= np.array([3, 4, 6])
+    return partners[(used & (mixed != own_friction)).any(axis=1)], partners[dim == 1]
+
+
+def _listed(labels: list[str]) -> str:
+    more = len(labels) - MAX_PARTNERS
+    return ", ".join(labels[:MAX_PARTNERS]) + (f" and {more} more" if more > 0 else "")
+
+
+def _geom_notes(model, names: Names, name: str, pairs) -> list[str]:
+    geom, notes, reachable = names.index("geom", name), [], False
+    overruled, frictionless, remedies = [], [], []
+    for kind, partners in (("geom", _geom_partners(model, geom)), ("flex", _flex_partners(model, geom))):
+        reachable |= partners.size > 0
+        larger, smooth = _compare(model, geom, kind, partners)
+        friction, prefix = getattr(model, f"{kind}_friction"), "flex " if kind == "flex" else ""
+        overruled += [f"{prefix}'{names.name(kind, i)}' {np.round(friction[i], 9).tolist()}" for i in larger]
+        if larger.size:
+            remedies.append(REMEDIES[kind])
+        frictionless += [f"{prefix}'{names.name(kind, i)}'" for i in smooth]
+    if overruled:
+        notes.append(
+            f"geom_friction of '{name}' does not decide its contacts with {_listed(overruled)}: a contact uses the "
+            f"side with the higher priority, or else the larger value. {' '.join(remedies)}"
+        )
+    if frictionless:
+        notes.append(
+            f"geom_friction of '{name}' has no effect on its contacts with {_listed(frictionless)}: "
+            "they are frictionless (condim 1)."
+        )
+    involved = np.flatnonzero((model.pair_geom1 == geom) | (model.pair_geom2 == geom))
+    explicit = [f"'{pair}'" for pair in (names.name("pair", i) for i in involved) if pair not in pairs]
+    if explicit:
+        notes.append(
+            f"geom_friction of '{name}' does not affect contact pair(s) {_listed(explicit)}: "
+            "use pair_friction for those."
+        )
+    if not reachable and not involved.size:
+        notes.append(
+            f"geom_friction of '{name}' has no effect: nothing can touch this geom "
+            "(see contype, conaffinity, contact exclusions and whether a body can move)."
+        )
+    return notes
 
 
 def friction_notes(model, names: Names, geoms, pairs) -> list[str]:
     if not geoms and not pairs:
         return []
+    D = mujoco.mjtDisableBit
+    if model.opt.disableflags & int(D.mjDSBL_CONTACT | D.mjDSBL_CONSTRAINT):
+        return ["Contacts are disabled in this model (option flag), so these frictions have no effect."]
     if model.opt.enableflags & int(mujoco.mjtEnableBit.mjENBL_OVERRIDE):
         return [
             "The model overrides contact parameters globally (option o_friction), so these frictions have no effect."
         ]
-    notes = []
-    for name in geoms:
-        geom = names.index("geom", name)
-        overruling = _overruling(model, geom)
-        if overruling.size:
-            listed = ", ".join(
-                f"'{names.name('geom', i)}' {np.round(model.geom_friction[i], 9).tolist()}"
-                for i in overruling[:MAX_PARTNERS]
-            )
-            more = overruling.size - MAX_PARTNERS
-            notes.append(
-                f"geom_friction of '{name}' does not decide its contacts with {listed}"
-                + (f" and {more} more geom(s)" if more > 0 else "")
-                + ": the other geom has a larger coefficient or a higher priority. "
-                "Configure that geom too, or lower both."
-            )
-        involved = np.flatnonzero((model.pair_geom1 == geom) | (model.pair_geom2 == geom))
-        explicit = [pair for pair in (names.name("pair", i) for i in involved) if pair not in pairs]
-        if explicit:
-            notes.append(
-                f"geom_friction of '{name}' does not affect contact pair(s) {', '.join(explicit[:MAX_PARTNERS])}"
-                f"{', ...' if len(explicit) > MAX_PARTNERS else ''}: use pair_friction for those."
-            )
+    notes = [note for name in geoms for note in _geom_notes(model, names, name, pairs)]
+    smooth = [f"'{name}'" for name in pairs if model.pair_dim[names.index("pair", name)] == 1]
+    if smooth:
+        notes.append(f"pair_friction of {_listed(smooth)} has no effect: the contact is frictionless (condim 1).")
     if len(notes) > MAX_NOTES:
         notes = [*notes[:MAX_NOTES], f"{len(notes) - MAX_NOTES} more friction note(s) omitted."]
     return notes

@@ -2,9 +2,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import perf_counter
 
-import anyio.from_thread
 import mujoco
 import numpy as np
+
+from .cancellation import check_cancelled
 
 STATE_SPEC = int(mujoco.mjtState.mjSTATE_INTEGRATION)
 MAX_CHUNK = 1000
@@ -15,9 +16,16 @@ ENGINE_ERROR = "engine error"
 
 
 @dataclass(frozen=True)
+class SleepState:
+    tree_asleep: np.ndarray
+    qacc_smooth: np.ndarray
+    sensordata: np.ndarray
+
+
+@dataclass(frozen=True)
 class SimState:
     vector: np.ndarray
-    asleep: np.ndarray | None = None
+    sleep: SleepState | None = None
 
 
 @dataclass(frozen=True)
@@ -27,13 +35,6 @@ class Failure:
     time: float
     held: int = 0
     state: SimState | None = None
-
-
-def check_cancelled() -> None:
-    try:
-        anyio.from_thread.check_cancelled()
-    except RuntimeError:
-        pass
 
 
 def can_sleep(model) -> bool:
@@ -63,7 +64,9 @@ def _set_sleep(model, data, asleep: np.ndarray) -> None:
 def capture(model, data) -> SimState:
     vector = np.empty(mujoco.mj_stateSize(model, STATE_SPEC))
     mujoco.mj_getState(model, data, vector, STATE_SPEC)
-    return SimState(vector, data.tree_asleep.copy() if can_sleep(model) else None)
+    if not can_sleep(model):
+        return SimState(vector)
+    return SimState(vector, SleepState(data.tree_asleep.copy(), data.qacc_smooth.copy(), data.sensordata.copy()))
 
 
 def refresh(model, data) -> None:
@@ -83,10 +86,14 @@ def _load_awake(model, data, vector: np.ndarray) -> None:
 def restore(model, data, state: SimState) -> None:
     _load_awake(model, data, state.vector)
     refresh(model, data)
-    if state.asleep is not None and can_sleep(model):
-        _set_sleep(model, data, state.asleep)
-        resting = state.asleep[model.dof_treeid] >= 0
-        data.qacc[resting] = data.qacc_smooth[resting] = data.qacc_warmstart[resting]
+    if state.sleep is None or not can_sleep(model):
+        return
+    _set_sleep(model, data, state.sleep.tree_asleep)
+    if sleeping(model, data):
+        resting = data.tree_asleep[model.dof_treeid] >= 0
+        data.qacc_smooth[resting] = state.sleep.qacc_smooth[resting]
+        data.sensordata[:] = state.sleep.sensordata
+        refresh(model, data)
 
 
 def awake_view(model, data, view=None):
@@ -174,8 +181,9 @@ def advance(model, data, nsteps: int, poll: Callable[[], None] = check_cancelled
         if attempt(run, data, warnings):
             failure = locate_failure(model, start, count, poll)
             if failure.state is None and previous is not None:
-                executed -= previous[1]
-                failure = locate_failure(model, *previous, poll)
+                earlier, steps = previous
+                executed -= steps
+                failure = locate_failure(model, earlier, steps + 1, poll)
             return replace(failure, step=executed + failure.step, held=executed + failure.held)
         executed += count
         if final:
