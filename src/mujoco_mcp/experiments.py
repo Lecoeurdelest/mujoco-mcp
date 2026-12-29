@@ -13,33 +13,42 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__
+from .friction import friction_notes
+from .stepping import STATE_SPEC, SimState, advice, attempt, can_sleep, capture, refresh
 
-STATE_SPEC = int(mujoco.mjtState.mjSTATE_INTEGRATION)
+SNAPSHOT_SCHEMA = 2
+METADATA_BYTES = 16384
 
 
 class ExperimentConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     seed: int = Field(default=0, ge=0, le=2**32 - 1, description="Seed for initial joint and observation noise")
     geom_friction: dict[str, list[float]] = Field(
-        default_factory=dict, description="Named geom -> [sliding, torsional, rolling], all nonnegative")
+        default_factory=dict,
+        description="Geom -> [sliding, torsional, rolling], all nonnegative. A contact uses the larger value of "
+                    "its two geoms, so set both, or a pair_friction")
     pair_friction: dict[str, list[float]] = Field(
-        default_factory=dict, description="Named explicit contact pair -> 5 nonnegative friction coefficients")
+        default_factory=dict,
+        description="Explicit contact pair -> [sliding1, sliding2, torsional, rolling1, rolling2], all nonnegative")
     joint_offsets: dict[str, float] = Field(
-        default_factory=dict, description="Named hinge/slide joint -> offset from qpos0, rad/m")
+        default_factory=dict, description="Hinge/slide joint -> offset from qpos0, rad/m")
     joint_noise_std: dict[str, float] = Field(
-        default_factory=dict, description="Named hinge/slide joint -> Gaussian initial-position std, rad/m")
+        default_factory=dict,
+        description="Hinge/slide joint -> Gaussian initial-position std, rad/m; "
+                    "each draw depends only on seed and joint")
     mocap_positions: dict[str, list[float]] = Field(
-        default_factory=dict, description="Named mocap body -> absolute world position [x,y,z], meters")
+        default_factory=dict, description="Mocap body -> absolute world position [x,y,z], meters")
     mocap_quaternions: dict[str, list[float]] = Field(
-        default_factory=dict, description="Named mocap body -> unit world quaternion [w,x,y,z]")
+        default_factory=dict, description="Mocap body -> unit world quaternion [w,x,y,z]")
     ctrl_bias: list[float] | None = Field(
         default=None, description="Additive bias, length nu, in actuator input units (before engine clamping)")
     sensor_noise_std: dict[str, float] = Field(
-        default_factory=dict, description="Named sensor -> Gaussian observation std, in that sensor's units")
+        default_factory=dict, description="Sensor -> Gaussian observation std, in that sensor's units")
     wrench_force_noise_std: float = Field(
         default=0, ge=0, description="Gaussian std (N) per observed wrench force axis; guard always uses raw load")
     metadata: dict[str, str] = Field(
-        default_factory=dict, description="Caller-owned string tags, e.g. trial_id, code_commit, param_version")
+        default_factory=dict,
+        description="Caller-owned string tags, e.g. trial_id, code_commit, param_version; at most 16 KiB of UTF-8")
 
 
 class Snapshot(BaseModel):
@@ -50,14 +59,32 @@ class Snapshot(BaseModel):
     experiment_hash: str
     state_spec: int
     state: list[float]
+    tree_asleep: list[int] | None = None
     steps_taken: int = Field(ge=0)
     state_revision: int = Field(ge=0)
     guard_triggered: bool
     runtime_error: str | None
+    checksum: str | None = None
 
 
 def digest(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _without_negative_zero(value):
+    if isinstance(value, dict):
+        return {key: _without_negative_zero(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_negative_zero(item) for item in value]
+    return value + 0.0 if isinstance(value, float) else value
+
+
+def canonical(config: ExperimentConfig) -> dict:
+    values = _without_negative_zero(config.model_dump())
+    return {**values, "wrench_force_noise_std": values["wrench_force_noise_std"] or 0}
+
+
+UNCONFIGURED_HASHES = {digest({}), digest(canonical(ExperimentConfig()))}
 
 
 def model_hash(model) -> str:
@@ -66,39 +93,25 @@ def model_hash(model) -> str:
     return hashlib.sha256(binary.tobytes()).hexdigest()
 
 
-def provenance(session) -> dict:
+def _code_hash() -> str:
     code = hashlib.sha256()
     for p in sorted(Path(__file__).parent.glob("*.py")):
         code.update(p.name.encode())
         code.update(p.read_bytes())
+    return code.hexdigest()
+
+
+SERVER_CODE_HASH = _code_hash()
+
+
+def provenance(session) -> dict:
     return {
         "source_type": "sim", "model_source": session.source,
         "model_hash": model_hash(session.model), "model_hash_format": "MuJoCo MJB SHA-256",
         "mujoco_version": mujoco.__version__, "server_version": __version__,
-        "server_code_hash": code.hexdigest(),
+        "server_code_hash": SERVER_CODE_HASH,
         "experiment_hash": digest(session.experiment), "experiment": session.experiment,
     }
-
-
-def integration_state(model, data) -> np.ndarray:
-    state = np.zeros(mujoco.mj_stateSize(model, STATE_SPEC))
-    mujoco.mj_getState(model, data, state, STATE_SPEC)
-    return state
-
-
-def restore_integration(model, data, state):
-    mujoco.mj_setState(model, data, state, STATE_SPEC)
-    mujoco.mj_forward(model, data)
-    # mj_forward changes warm-start inputs. Restore the exact integration state
-    # after refreshing derived quantities to preserve continuation/replay.
-    mujoco.mj_setState(model, data, state, STATE_SPEC)
-
-
-def _id(model, kind, name):
-    idx = mujoco.mj_name2id(model, kind, name)
-    if idx < 0:
-        raise ValueError(f"Unknown {kind.name.removeprefix('mjOBJ_').lower()} '{name}'")
-    return idx
 
 
 def _vector(values, length, label, nonnegative=False):
@@ -108,38 +121,41 @@ def _vector(values, length, label, nonnegative=False):
     return arr
 
 
-def configure(session, config: ExperimentConfig):
+def _noise(identity, sigma: float, size=None):
+    return np.random.default_rng(int(digest(identity)[:16], 16)).normal(0, sigma, size)
+
+
+def configure(session, config: ExperimentConfig) -> list[str]:
     """Validate first; apply the whole configuration and reset to its seeded start."""
-    m = session.model
+    m, names = session.model, session.names
     if session.running or session.viewer_open:
         raise ValueError("Close the viewer before configuring an experiment; reopen it afterwards")
-    if len(json.dumps(config.metadata)) > 16384:
-        raise ValueError("metadata must be at most 16 KiB")
+    size = sum(len(text.encode()) for item in config.metadata.items() for text in item)
+    if size > METADATA_BYTES:
+        raise ValueError(f"metadata holds {size} bytes of UTF-8; the limit is {METADATA_BYTES}")
     friction = session.base_friction.copy()
     for name, values in config.geom_friction.items():
-        idx = _id(m, mujoco.mjtObj.mjOBJ_GEOM, name)
-        friction[idx] = _vector(values, 3, f"friction for '{name}'", True)
+        friction[names.index("geom", name)] = _vector(values, 3, f"friction for '{name}'", True)
     pair_friction = session.base_pair_friction.copy()
     for name, values in config.pair_friction.items():
-        idx = _id(m, mujoco.mjtObj.mjOBJ_PAIR, name)
-        pair_friction[idx] = _vector(values, 5, f"pair friction for '{name}'", True)
+        pair_friction[names.index("pair", name)] = _vector(values, 5, f"pair friction for '{name}'", True)
     candidate = mujoco.MjData(m)
-    mujoco.mj_resetData(m, candidate)
-    rng = np.random.default_rng(config.seed)
     for name in sorted(config.joint_offsets.keys() | config.joint_noise_std.keys()):
-        idx = _id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
+        idx = names.index("joint", name)
         if int(m.jnt_type[idx]) not in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
             raise ValueError("Joint offsets/noise support hinge and slide joints only; use mocap poses or set_state for other joints")
         sigma, offset = config.joint_noise_std.get(name, 0), config.joint_offsets.get(name, 0)
         if not np.isfinite(sigma) or not np.isfinite(offset) or sigma < 0:
             raise ValueError("Joint offset must be finite and noise std must be finite and nonnegative")
-        value = candidate.qpos[m.jnt_qposadr[idx]] + offset + rng.normal(0, sigma)
-        if m.jnt_limited[idx] and not m.jnt_range[idx, 0] <= value <= m.jnt_range[idx, 1]:
-            raise ValueError(f"Sampled initial position for '{name}' exceeds its joint limits")
+        value = candidate.qpos[m.jnt_qposadr[idx]] + offset + _noise([config.seed, "joint", name], sigma)
+        low, high = m.jnt_range[idx]
+        if m.jnt_limited[idx] and not low <= value <= high:
+            raise ValueError(
+                f"Sampled initial position {value:.6g} for '{name}' exceeds its joint limits [{low:.6g}, {high:.6g}]"
+            )
         candidate.qpos[m.jnt_qposadr[idx]] = value
     for name in config.mocap_positions.keys() | config.mocap_quaternions.keys():
-        body = _id(m, mujoco.mjtObj.mjOBJ_BODY, name)
-        mid = int(m.body_mocapid[body])
+        mid = int(m.body_mocapid[names.index("body", name)])
         if mid < 0:
             raise ValueError(f"Body '{name}' is not a mocap body")
         if name in config.mocap_positions:
@@ -150,66 +166,98 @@ def configure(session, config: ExperimentConfig):
                 raise ValueError("mocap quaternion must be unit norm (w,x,y,z)")
             candidate.mocap_quat[mid] = quat
     for name, sigma in config.sensor_noise_std.items():
-        _id(m, mujoco.mjtObj.mjOBJ_SENSOR, name)
+        names.index("sensor", name)
         if not np.isfinite(sigma) or sigma < 0:
             raise ValueError("Sensor noise std must be finite and nonnegative")
     bias = np.zeros(m.nu) if config.ctrl_bias is None else _vector(config.ctrl_bias, m.nu, "ctrl_bias")
     candidate.ctrl[:] += bias
-    old_friction = m.geom_friction.copy()
-    old_pair_friction = m.pair_friction.copy()
-    try:
-        m.geom_friction[:] = friction
-        m.pair_friction[:] = pair_friction
-        mujoco.mj_forward(m, candidate)
-        state = integration_state(m, candidate)
-        if not np.all(np.isfinite(state)) or any(w.number for w in candidate.warning):
-            raise ValueError("Configured initial state is unstable")
-    except Exception:
-        m.geom_friction[:] = old_friction
-        m.pair_friction[:] = old_pair_friction
-        raise
+    previous = m.geom_friction.copy(), m.pair_friction.copy()
+    m.geom_friction[:], m.pair_friction[:] = friction, pair_friction
+    reason = attempt(lambda: refresh(m, candidate), candidate, 0)
+    if reason:
+        m.geom_friction[:], m.pair_friction[:] = previous
+        raise ValueError(f"Configured initial state is unstable ({reason}). {advice(m, reason)}")
     mujoco.mj_copyData(session.data, m, candidate)
     session.ctrl_bias = bias
-    session.experiment = config.model_dump()
-    session.experiment_initial_state = state
+    session.experiment = canonical(config)
+    session.experiment_start = capture(m, candidate)
     session.steps_taken = session.state_revision = 0
     session.guard_triggered = False
-    session.last_guard = session.runtime_error = None
+    session.runtime_error = session.engine_warning = None
+    return friction_notes(m, names, config.geom_friction, config.pair_friction)
 
 
 def observation_noise(session, channel: str, size: int, sigma: float):
     """Read-only, reproducible noise for a given state and channel (no RNG drift)."""
-    identity = digest([session.experiment.get("seed", 0), session.steps_taken, session.state_revision, channel])
-    seed = int(identity[:16], 16)
-    return np.random.default_rng(seed).normal(0, sigma, size)
+    identity = [session.experiment.get("seed", 0), session.steps_taken, session.state_revision, channel]
+    return _noise(identity, sigma, size)
+
+
+def _checksum(saved: Snapshot) -> str:
+    return digest(_without_negative_zero(saved.model_dump(exclude={"checksum"})))
 
 
 def snapshot(session) -> dict:
     if session.running:
         raise ValueError("Pause before taking a snapshot")
-    return Snapshot(
-        mujoco_version=mujoco.__version__, model_hash=model_hash(session.model),
-        experiment_hash=digest(session.experiment), state_spec=STATE_SPEC,
-        state=integration_state(session.model, session.data).tolist(),
+    state = capture(session.model, session.data)
+    if not np.all(np.isfinite(state.vector)):
+        raise ValueError("The session state is not finite, so it cannot be saved; call mujoco_reset first")
+    saved = Snapshot(
+        schema_version=SNAPSHOT_SCHEMA, mujoco_version=mujoco.__version__, model_hash=model_hash(session.model),
+        experiment_hash=digest(session.experiment), state_spec=STATE_SPEC, state=state.vector.tolist(),
+        tree_asleep=None if state.asleep is None else state.asleep.tolist(),
         steps_taken=session.steps_taken, state_revision=session.state_revision,
         guard_triggered=session.guard_triggered, runtime_error=session.runtime_error,
-    ).model_dump()
+    )
+    saved.checksum = _checksum(saved)
+    return saved.model_dump()
 
 
-def restore_snapshot(session, saved: Snapshot):
+def _saved_state(session, saved: Snapshot) -> SimState:
+    if saved.schema_version not in (1, SNAPSHOT_SCHEMA):
+        raise ValueError(f"Snapshot schema {saved.schema_version} is not supported by server {__version__}")
+    if (saved.schema_version > 1 or saved.checksum) and saved.checksum != _checksum(saved):
+        raise ValueError(
+            "Snapshot content does not match its checksum, so it was altered or truncated after capture. "
+            "Pass the JSON of mujoco_get_snapshot back unchanged."
+        )
+    if saved.mujoco_version != mujoco.__version__ or saved.state_spec != STATE_SPEC:
+        raise ValueError(
+            f"Snapshot was taken with MuJoCo {saved.mujoco_version}, but this server runs {mujoco.__version__}; "
+            "restore it with the same version."
+        )
+    current = digest(session.experiment)
+    if saved.experiment_hash != current and not {saved.experiment_hash, current} <= UNCONFIGURED_HASHES:
+        raise ValueError(
+            "Snapshot experiment configuration does not match this session. Apply the config it was taken with, "
+            "metadata included, using mujoco_configure_experiment, then restore."
+        )
+    if saved.model_hash != model_hash(session.model):
+        raise ValueError(
+            "Snapshot model does not match this session: the compiled model differs. "
+            "Load the model (and assets) it was taken with, then restore."
+        )
+    model = session.model
+    vector = _vector(saved.state, mujoco.mj_stateSize(model, STATE_SPEC), "snapshot state")
+    if saved.tree_asleep is None or not can_sleep(model):
+        return SimState(vector)
+    asleep = np.asarray(saved.tree_asleep, dtype=np.int32)
+    resting = np.flatnonzero(asleep >= 0)
+    if asleep.shape != (model.ntree,) or not np.array_equal(np.sort(asleep[resting]), resting):
+        raise ValueError("Snapshot tree_asleep does not fit this model")
+    return SimState(vector, asleep)
+
+
+def restore_snapshot(session, saved: Snapshot) -> None:
     if session.running:
         raise ValueError("Pause before restoring a snapshot")
-    if saved.schema_version != 1 or saved.state_spec != STATE_SPEC or saved.mujoco_version != mujoco.__version__:
-        raise ValueError("Snapshot schema, state signature or MuJoCo version does not match")
-    if saved.model_hash != model_hash(session.model) or saved.experiment_hash != digest(session.experiment):
-        raise ValueError("Snapshot model or experiment configuration does not match this session")
-    state = _vector(saved.state, mujoco.mj_stateSize(session.model, STATE_SPEC), "snapshot state")
-    candidate = mujoco.MjData(session.model)
-    restore_integration(session.model, candidate, state)
-    if not np.all(np.isfinite(candidate.qpos)) or not np.all(np.isfinite(candidate.qvel)) or any(w.number for w in candidate.warning):
-        raise ValueError("Snapshot produced an unstable state")
-    mujoco.mj_copyData(session.data, session.model, candidate)
+    state = _saved_state(session, saved)
+    with session.transaction():
+        reason = session.load(state)
+        if reason:
+            raise ValueError(f"Snapshot produced an unstable state ({reason}). {advice(session.model, reason)}")
     session.steps_taken, session.state_revision = saved.steps_taken, saved.state_revision
     session.guard_triggered, session.runtime_error = saved.guard_triggered, saved.runtime_error
-    session.last_guard = None
+    session.engine_warning = None
     session.run_generation += 1

@@ -3,93 +3,144 @@
 import mujoco
 import numpy as np
 
-from .stepping import instability, warning_counts
+from .names import Names
+from .stepping import (
+    Failure, attempt, awake_view, can_sleep, capture, check_cancelled, refresh, sleeping, warning_counts,
+)
 
 
-def body_subtree(model, body_name: str) -> tuple[int, np.ndarray]:
-    body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body_name)
-    if body <= 0:
-        raise ValueError(f"Unknown or world body '{body_name}'; choose a non-world body")
-    bodies = np.zeros(model.nbody, dtype=bool)
-    bodies[body] = True
-    for child in range(body + 1, model.nbody):
-        bodies[child] = bodies[model.body_parentid[child]]
-    return body, bodies[model.geom_bodyid]
+def _flex_bodies(model, flex: int) -> np.ndarray:
+    parts = []
+    for kind in ("vert", "node"):
+        first, count = (int(getattr(model, f"flex_{kind}{field}")[flex]) for field in ("adr", "num"))
+        parts.append(getattr(model, f"flex_{kind}bodyid")[first : first + count])
+    bodies = np.concatenate(parts)
+    return bodies[bodies >= 0]
 
 
-def subtree_wrench(model, data, body: int, in_subtree: np.ndarray) -> dict:
-    empty = {"force_N": 0.0, "force_xyz_N": [0.0] * 3, "torque_xyz_Nm": [0.0] * 3, "n_contacts": 0}
-    if not data.ncon:
-        return empty
-    contacts = data.contact
-    geoms = contacts.geom
-    if np.any(geoms < 0):
-        raise ValueError("Contact wrench/guard currently supports rigid geom contacts only, not flex contacts")
-    sides = in_subtree[geoms]
-    external = np.flatnonzero(sides[:, 0] != sides[:, 1])
-    if not external.size:
-        return empty
-    local = np.zeros((external.size, 6))
-    for row, index in zip(local, external.tolist()):
-        mujoco.mj_contactForce(model, data, index, row)
-    if not np.all(np.isfinite(local)):
-        raise ValueError("Non-finite contact force; reset required")
-    sign = np.where(sides[external, 1], 1.0, -1.0)[:, None]
-    frames = contacts.frame[external].reshape(-1, 3, 3)
-    forces = sign * (local[:, None, :3] @ frames)[:, 0]
-    moments = sign * (local[:, None, 3:] @ frames)[:, 0]
-    torques = moments + np.cross(contacts.pos[external] - data.xpos[body], forces)
-    return {
-        "force_N": float(np.linalg.norm(local[:, :3], axis=1).sum()),
-        "force_xyz_N": forces.sum(axis=0).tolist(),
-        "torque_xyz_Nm": torques.sum(axis=0).tolist(),
-        "n_contacts": int(external.size),
-    }
+class ContactLoad:
+    def __init__(self, model, names: Names, body_name: str):
+        body = names.index("body", body_name)
+        if body == 0:
+            raise ValueError(f"'{body_name}' is the world body; choose a non-world body")
+        bodies = np.zeros(model.nbody, dtype=bool)
+        bodies[body] = True
+        for child in range(body + 1, model.nbody):
+            bodies[child] = bodies[model.body_parentid[child]]
+        self._model = model
+        self._body = body
+        self._inside = np.append(bodies[model.geom_bodyid], False)
+        self._soft_inside = np.zeros(model.nflex + 1, dtype=bool)
+        for flex in range(model.nflex):
+            self._soft_inside[flex] = bodies[_flex_bodies(model, flex)].any()
+        self._geom_tree = model.body_treeid[model.geom_bodyid] if can_sleep(model) else None
+        self._view = self._resting_key = self._resting = None
+
+    def measure(self, data) -> dict:
+        if not sleeping(self._model, data):
+            magnitudes, forces, torques = self._external(data)
+        else:
+            at_rest = np.append(data.tree_asleep >= 0, True)[self._geom_tree]
+            key = at_rest.tobytes() + data.mocap_pos.tobytes() + data.mocap_quat.tobytes()
+            if key != self._resting_key:
+                self._view = awake_view(self._model, data, self._view)
+                self._resting = self._external(self._view, at_rest, True)
+                self._resting_key = key
+            magnitudes, forces, torques = (
+                np.concatenate(parts) for parts in zip(self._external(data, at_rest, False), self._resting)
+            )
+        load, force, torque = float(magnitudes.sum()), forces.sum(axis=0) + 0.0, torques.sum(axis=0) + 0.0
+        if not np.all(np.isfinite([load, *force, *torque])):
+            raise ValueError("the contact force is not finite")
+        return {
+            "force_N": load, "force_xyz_N": force.tolist(), "torque_xyz_Nm": torque.tolist(),
+            "n_contacts": int(magnitudes.size),
+        }
+
+    def _external(self, data, at_rest=None, resting=False):
+        contacts = data.contact
+        geoms = contacts.geom.reshape(-1, 2)
+        soft = geoms < 0
+        sides = np.where(soft, self._soft_inside[contacts.flex.reshape(-1, 2)], self._inside[geoms])
+        if np.any(soft.any(axis=1) & sides.any(axis=1)):
+            raise ValueError("contact forces are measured between rigid geoms only, and a flex touches this body")
+        selected = sides[:, 0] != sides[:, 1]
+        if at_rest is not None:
+            selected &= at_rest[geoms].all(axis=1) == resting
+        external = np.flatnonzero(selected)
+        local = np.zeros((external.size, 6))
+        for row, index in zip(local, external.tolist()):
+            mujoco.mj_contactForce(self._model, data, index, row)
+        sign = np.where(sides[external, 1], 1.0, -1.0)[:, None]
+        frames = contacts.frame[external].reshape(-1, 3, 3)
+        forces = sign * (local[:, None, :3] @ frames)[:, 0]
+        moments = sign * (local[:, None, 3:] @ frames)[:, 0]
+        torques = moments + np.cross(contacts.pos[external] - data.xpos[self._body], forces)
+        return np.linalg.norm(local[:, :3], axis=1), forces, torques
 
 
-def contact_wrench(model, data, body_name: str) -> dict:
-    return subtree_wrench(model, data, *body_subtree(model, body_name))
+class RungeKuttaStages:
+    def __init__(self, model):
+        self._model = model
+        self._stage = mujoco.MjData(model)
+
+    def peak(self, data, load: ContactLoad) -> float:
+        model, stage = self._model, self._stage
+        half = 0.5 * model.opt.timestep
+        mujoco.mj_copyData(stage, model, data)
+        stage.qacc_warmstart[:] = data.qacc
+        velocity, acceleration, activation = data.qvel.copy(), data.qacc.copy(), data.act_dot.copy()
+        peak = 0.0
+        for _ in range(2):
+            position = data.qpos.copy()
+            mujoco.mj_integratePos(model, position, velocity, half)
+            stage.qpos[:] = position
+            stage.qvel[:] = data.qvel + half * acceleration
+            stage.act[:] = data.act + half * activation
+            stage.time = data.time + half
+            mujoco.mj_forward(model, stage)
+            peak = max(peak, load.measure(stage)["force_N"])
+            velocity, acceleration, activation = stage.qvel.copy(), stage.qacc.copy(), stage.act_dot.copy()
+        return peak
 
 
-def guarded_step(model, data, nsteps: int, body_name: str, force_limit: float,
-                 on_step=None, on_sample=None, record_every=0) -> dict:
+def guarded_step(model, data, nsteps: int, load: ContactLoad, force_limit: float,
+                 on_sample=None, record_every=0) -> tuple[dict, Failure | None]:
     """Stop integration at the first excessive contact load, not at batch end.
 
     Load = sum of the magnitudes of all external contact forces on this body
     subtree. Unlike a resultant, opposed jamming contacts do not cancel it.
     No further physical motion is commanded after a tripped guard.
     """
-    if nsteps < 1 or nsteps > 10000 or not np.isfinite(force_limit) or force_limit <= 0:
-        raise ValueError("nsteps must be 1..10000 and force_limit must be finite and positive")
-    if on_sample and record_every < 1:
-        raise ValueError("record_every must be positive when recording")
-    subtree = body_subtree(model, body_name)
-    initial = subtree_wrench(model, data, *subtree)
-    peak = initial["force_N"]
+    stages = RungeKuttaStages(model) if model.opt.integrator == mujoco.mjtIntegrator.mjINT_RK4 else None
     warnings = warning_counts(data)
+    wrench = load.measure(data)
+    peak = wrench["force_N"]
     executed = 0
-    last_recorded = -1
-    if on_sample:
-        on_sample(initial, peak)
-        last_recorded = 0
-    for _ in range(nsteps):
-        if peak > force_limit:
-            break
+    failure = None
+
+    def step():
+        nonlocal wrench, peak
+        during = stages.peak(data, load) if stages else 0.0
         mujoco.mj_step(model, data)
-        executed += 1
-        if on_step:
-            on_step()
-        # mj_step contains the force used in that integration step; forward
+        # mj_step contains the force used in that integration step; refresh
         # recomputes force at the new pose. Check both, preserving transient peaks.
-        peak = max(peak, subtree_wrench(model, data, *subtree)["force_N"])
-        mujoco.mj_forward(model, data)
-        if instability(data, warnings):
-            raise ValueError("MuJoCo instability during guarded stepping; reset required")
-        initial = subtree_wrench(model, data, *subtree)
-        peak = max(peak, initial["force_N"])
-        if on_sample and (executed % record_every == 0 or peak > force_limit):
-            on_sample(initial, peak)
-            last_recorded = executed
-    if on_sample and last_recorded != executed:
-        on_sample(initial, peak)
-    return {**initial, "peak_force_N": peak, "executed_steps": executed, "tripped": peak > force_limit}
+        during = max(during, load.measure(data)["force_N"])
+        refresh(model, data)
+        wrench = load.measure(data)
+        peak = max(peak, during, wrench["force_N"])
+
+    if on_sample:
+        on_sample(wrench, peak, executed)
+    while executed < nsteps and peak <= force_limit:
+        check_cancelled()
+        before = capture(model, data)
+        reason = attempt(step, data, warnings)
+        if reason:
+            time = float(before.vector[0]) + model.opt.timestep
+            failure = Failure(reason, executed + 1, time, executed, before)
+            break
+        executed += 1
+        if on_sample and (executed % record_every == 0 or executed == nsteps or peak > force_limit):
+            on_sample(wrench, peak, executed)
+    return {**wrench, "peak_force_N": peak, "executed_steps": executed, "tripped": peak > force_limit}, failure

@@ -1,40 +1,43 @@
 import argparse
 import base64
-import functools
-import json
 import logging
 import os
+import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Literal
-from weakref import WeakValueDictionary
 
-import anyio
 import mujoco
 import numpy as np
-from mcp.server.fastmcp import FastMCP
-from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
+from mcp.types import ImageContent, ToolAnnotations
 from pydantic import Field
 
-from .sessions import SessionRegistry
-from .viewer import ViewerController
-from .contact import contact_wrench, guarded_step
+from . import __version__, transport
 from . import experiments as E
+from . import payloads as P
 from . import render as R
+from .calls import Server, clean_text, is_busy
+from .contact import ContactLoad, guarded_step
+from .framing import FreeCamera
 from .rollout import MAX_CANDIDATES, MAX_TOTAL_STEPS, rollout
-from .stepping import advance
+from .sessions import SessionRegistry, SimSession, check_session_id, session_limit
+from .stepping import (
+    ENGINE_ERROR, Failure, SimState, advance, advice, attempt, capture, check_cancelled, refresh, warning_counts,
+)
+from .viewer import ViewerController
 
 SAMPLES_DIR = Path(__file__).parent / "samples"
-DEFAULT_INCLUDE = ("qpos", "qvel", "ctrl", "sensors")
-ALLOWED_INCLUDE = ("qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies", "contacts")
 ROLLOUT_INCLUDE = ("qpos", "qvel", "sensors_raw", "bodies", "contacts")
-MAX_CONTACTS_LISTED = 20
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+TRACE_INCLUDE = ("qpos", "qvel", "sensors")
+MAX_FRAMES = 2000
+MAX_REPLY_VALUES = 200_000
+FRAME_VALUES = 12
+WARNING_CODES = re.compile(r"[a-z]+(, [a-z]+)*")
 
 REGISTRY = SessionRegistry()
 
-mcp = FastMCP(
+mcp = Server(
     "mujoco_mcp",
     instructions=(
         "MuJoCo physics simulation server with multiple independent named sessions. "
@@ -52,44 +55,18 @@ mcp = FastMCP(
         "mujoco_configure_experiment configures seeded initial conditions and observation noise. "
         "Use mujoco_rollout to compare many candidate control sequences in one call without changing the session. "
         "Use mujoco_render to see the scene as an image; it needs no viewer. "
+        "A failed or cancelled call leaves its session unchanged, except that stepping into an instability "
+        "holds the last good state and sets runtime_error. If a call times out on your side it may still finish: "
+        "compare steps_taken from mujoco_get_state before repeating it. "
         "Save provenance, snapshots and returned traces in your own application."
     ),
 )
-
-_CALL_ORDER: WeakValueDictionary[str, anyio.Lock] = WeakValueDictionary()
-
-
-def _tool_result(result) -> CallToolResult:
-    payload, *extra = result if isinstance(result, tuple) else (result,)
-    return CallToolResult(
-        content=[TextContent(type="text", text=_dump(payload)), *extra],
-        structuredContent=payload,
-    )
-
-
-def tool(annotations: ToolAnnotations):
-    def register(fn):
-        @functools.wraps(fn)
-        async def handler(**kwargs) -> CallToolResult:
-            def run():
-                return _tool_result(fn(**kwargs))
-
-            session_id = kwargs.get("session_id")
-            if session_id is None:
-                return await anyio.to_thread.run_sync(run)
-            order = _CALL_ORDER.setdefault(session_id, anyio.Lock())
-            async with order:
-                return await anyio.to_thread.run_sync(run)
-
-        mcp.tool(name=fn.__name__, annotations=annotations, structured_output=False)(handler)
-        return fn
-
-    return register
-
+mcp._mcp_server.version = __version__
 
 PrecisionArg = Annotated[int, Field(ge=1, le=12, description="Decimal places for returned floats")]
+StateBlock = Literal["qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies", "contacts"]
 IncludeArg = Annotated[
-    list[Literal["qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies", "contacts"]] | None,
+    list[StateBlock] | None,
     Field(
         description=(
             "State blocks to return, any of: qpos, qvel, ctrl, sensors, sensors_raw, bodies, contacts "
@@ -102,50 +79,16 @@ CtrlArg = Annotated[
     Field(
         description=(
             "Actuator controls: full vector in actuator order, or {actuator_name: value} for a subset. "
-            "Persists on the session until changed."
+            "Persists on the session until changed. Values beyond ctrlrange are clamped by the engine "
+            "and then reported as clamped_ctrl"
         )
     ),
 ]
+BodyArg = Annotated[str, Field(description="Non-world body name from mujoco_model_info")]
 
 
 def _samples() -> list[str]:
     return sorted(p.stem for p in SAMPLES_DIR.glob("*.xml"))
-
-
-def _dump(payload: dict) -> str:
-    return json.dumps(payload, separators=(",", ":"), allow_nan=False)
-
-
-def _np(a, p: int) -> list:
-    return (np.round(np.asarray(a, dtype=float), p) + 0.0).tolist()
-
-
-def _name(m, objtype, i: int, prefix: str) -> str:
-    return mujoco.mj_id2name(m, objtype, i) or f"{prefix}{i}"
-
-
-def _joint_names(m) -> list[str]:
-    return [_name(m, mujoco.mjtObj.mjOBJ_JOINT, i, "joint") for i in range(m.njnt)]
-
-
-def _actuator_names(m) -> list[str]:
-    return [_name(m, mujoco.mjtObj.mjOBJ_ACTUATOR, i, "actuator") for i in range(m.nu)]
-
-
-def _sensor_names(m) -> list[str]:
-    return [_name(m, mujoco.mjtObj.mjOBJ_SENSOR, i, "sensor") for i in range(m.nsensor)]
-
-
-def _key_names(m) -> list[str]:
-    return [_name(m, mujoco.mjtObj.mjOBJ_KEY, i, "key") for i in range(m.nkey)]
-
-
-def _camera_names(m) -> list[str]:
-    return [_name(m, mujoco.mjtObj.mjOBJ_CAMERA, i, "camera") for i in range(m.ncam)]
-
-
-def _enum_label(enum_cls, value: int, prefix: str) -> str:
-    return enum_cls(value).name.removeprefix(prefix).lower()
 
 
 def _resolve_path(file_path: str) -> Path:
@@ -164,175 +107,137 @@ def _resolve_path(file_path: str) -> Path:
     return path
 
 
+def _compile(sample, file_path, xml_string) -> tuple["mujoco.MjModel", str]:
+    given = [x for x in (sample, file_path, xml_string) if x]
+    if len(given) != 1:
+        raise ValueError(
+            "Provide exactly one of sample, file_path, xml_string. "
+            f"Bundled samples: {', '.join(_samples())}."
+        )
+    hint = ""
+    if sample:
+        path = SAMPLES_DIR / f"{sample}.xml"
+        if not path.is_file():
+            raise ValueError(f"Unknown sample '{sample}'. Available: {', '.join(_samples())}.")
+        loader, argument, source = mujoco.MjModel.from_xml_path, str(path), f"sample:{sample}"
+    elif file_path:
+        path = _resolve_path(file_path)
+        loader, argument, source = mujoco.MjModel.from_xml_path, str(path), clean_text(str(path))
+        if path.suffix.lower() == ".mjb":
+            loader = mujoco.MjModel.from_binary_path
+            hint = (
+                f". An .mjb file loads only in the MuJoCo version that wrote it, and this server runs "
+                f"{mujoco.__version__}: load the MJCF .xml instead, or compile the file again."
+            )
+    else:
+        loader, argument, source = mujoco.MjModel.from_xml_string, xml_string, "xml_string"
+    mujoco.mj_setCacheCapacity(mujoco.mj_getCache(), 0)
+    try:
+        return loader(argument), source
+    except Exception as exc:
+        raise ValueError(f"Model load failed: {str(exc).strip()}{hint}") from exc
+
+
 def _ctrl_values(session, ctrl, current=None) -> np.ndarray:
-    m = session.model
-    if m.nu == 0:
+    controls, bias = session.controls, session.ctrl_bias
+    if not controls.names:
         raise ValueError("Model has no actuators; ctrl cannot be applied.")
     if isinstance(ctrl, dict):
-        arr = (session.data.ctrl if current is None else current) - session.ctrl_bias
+        values = (session.data.ctrl if current is None else current).copy()
         for name, value in ctrl.items():
-            aid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
-            if aid < 0:
-                raise ValueError(
-                    f"Unknown actuator '{name}'. Actuators: {', '.join(_actuator_names(m))}."
-                )
-            if not np.isfinite(value):
-                raise ValueError(f"ctrl for '{name}' contains non-finite values.")
-            arr[aid] = float(value)
+            index = controls.index(name)
+            values[index] = value + bias[index]
+    elif len(ctrl) != len(controls.names):
+        order = ", ".join(controls.names[:P.MAX_CONTACTS_LISTED])
+        more = "" if len(controls.names) <= P.MAX_CONTACTS_LISTED else ", ... (see mujoco_model_info)"
+        raise ValueError(
+            f"ctrl has {len(ctrl)} value(s) but the model takes {len(controls.names)}, in this order: {order}{more}."
+        )
     else:
-        if len(ctrl) != m.nu:
-            raise ValueError(
-                f"ctrl has length {len(ctrl)} but the model has {m.nu} actuator(s). "
-                f"Actuator order: {', '.join(_actuator_names(m))}."
-            )
-        arr = np.asarray(ctrl, dtype=float)
-        if arr.shape != (m.nu,) or not np.all(np.isfinite(arr)):
-            raise ValueError("ctrl contains non-finite values.")
-    result = arr + session.ctrl_bias
-    if not np.all(np.isfinite(result)):
-        raise ValueError("ctrl plus bias contains non-finite values")
-    return result
+        values = np.asarray(ctrl, dtype=float) + bias
+    if not np.all(np.isfinite(values)):
+        raise ValueError("ctrl contains non-finite values")
+    return values
 
 
 def _apply_ctrl(session, ctrl) -> None:
     session.data.ctrl[:] = _ctrl_values(session, ctrl)
 
 
-def _require_step_ready(session):
+def _evaluate(session, subject: str) -> None:
+    model, data = session.model, session.data
+    reason = attempt(lambda: refresh(model, data), data, warning_counts(data))
+    if reason:
+        raise ValueError(f"{subject} cannot be simulated ({reason}), so nothing was changed. {advice(model, reason)}")
+    session.engine_warning = None
+
+
+def _start_warning(model, reason: str | None) -> str | None:
+    return reason and f"The engine warns about this start state ({reason}). {advice(model, reason)}"
+
+
+def _require_paused(session, action: str) -> None:
+    if session.running:
+        raise ValueError(f"Session is running. Call mujoco_set_running with running=false before {action}.")
+
+
+def _require_step_ready(session) -> None:
     if session.guard_triggered:
         raise ValueError("Force guard is latched. Call mujoco_reset or restore a pre-stop snapshot before stepping.")
     if session.runtime_error:
-        raise ValueError(f"Call mujoco_reset before stepping: {session.runtime_error}")
-
-
-def _sensor_payload(session, d, p: int, raw=False) -> dict:
-    m = session.model
-    out = {}
-    for i in range(m.nsensor):
-        adr, dim = int(m.sensor_adr[i]), int(m.sensor_dim[i])
-        name = _name(m, mujoco.mjtObj.mjOBJ_SENSOR, i, "sensor")
-        values = d.sensordata[adr : adr + dim].copy()
-        sigma = session.experiment.get("sensor_noise_std", {}).get(name, 0)
-        if not raw and sigma:
-            values += E.observation_noise(session, name, dim, sigma)
-        vals = _np(values, p)
-        out[name] = vals[0] if dim == 1 else vals
-    return out
-
-
-def _advance(session, nsteps: int) -> None:
-    """Advance under session.lock, updating derived values to the final state."""
-    _require_step_ready(session)
-    executed, reason = advance(session.model, session.data, nsteps)
-    session.steps_taken += executed
-    if reason:
-        session.runtime_error = (
-            f"Simulation '{session.session_id}' became unstable ({reason}) after "
-            f"{session.steps_taken} total steps, so the current state is not trustworthy. "
-            "Call mujoco_reset, then retry with smaller ctrl values, fewer steps per call, "
-            "or a smaller timestep."
-        )
         raise ValueError(session.runtime_error)
 
 
-VIEWER = ViewerController(_advance)
-
-
-def _body_payload(m, d, p: int) -> dict:
-    out = {}
-    for i in range(1, m.nbody):
-        out[_name(m, mujoco.mjtObj.mjOBJ_BODY, i, "body")] = {
-            "pos": _np(d.xpos[i], p),
-            "quat": _np(d.xquat[i], p),
-        }
-    return out
-
-
-def _contact_payload(m, d, p: int) -> dict:
-    items = []
-    force = np.zeros(6)
-    for i in range(min(int(d.ncon), MAX_CONTACTS_LISTED)):
-        c = d.contact[i]
-        mujoco.mj_contactForce(m, d, i, force)
-        items.append(
-            {
-                "geom1": _name(m, mujoco.mjtObj.mjOBJ_GEOM, int(c.geom1), "geom"),
-                "geom2": _name(m, mujoco.mjtObj.mjOBJ_GEOM, int(c.geom2), "geom"),
-                "pos": _np(c.pos, p),
-                "dist": float(np.round(c.dist, p) + 0.0),
-                "normal_force": float(np.round(force[0], p) + 0.0),
-            }
+def _refuse_bad_start(session, failure: Failure | None) -> None:
+    if failure and failure.state is None:
+        raise ValueError(
+            f"Simulation '{session.session_id}' cannot be stepped from this state ({failure.reason}), "
+            f"so nothing was changed. {advice(session.model, failure.reason)}"
         )
-    return {"ncon": int(d.ncon), "listed": len(items), "contacts": items}
 
 
-def _state_payload(session, include, p: int) -> dict:
-    d = session.data
-    keys = DEFAULT_INCLUDE if include is None else tuple(include)
-    bad = [k for k in keys if k not in ALLOWED_INCLUDE]
-    if bad:
-        raise ValueError(f"Unknown include key(s) {bad}. Allowed: {list(ALLOWED_INCLUDE)}.")
-    out = {
-        "session_id": session.session_id,
-        "time": round(float(d.time), p),
-        "running": session.running,
-        "viewer_open": session.viewer_open,
-        "runtime_error": session.runtime_error,
-        "guard_triggered": session.guard_triggered,
-    }
-    out.update(_measurements(session, d, keys, p))
-    return out
+def _hold(session, failure: Failure) -> None:
+    where = f"after step {session.steps_taken + failure.step} (t={failure.time:.6g} s)"
+    if WARNING_CODES.fullmatch(failure.reason):
+        what = f"became unstable ({failure.reason}) {where}"
+    else:
+        what = f"stopped {where}: {failure.reason}"
+    session.load(failure.state)
+    session.steps_taken += failure.held
+    session.engine_warning = None
+    session.runtime_error = (
+        f"Simulation '{session.session_id}' {what}. It is held at the last good state, after step "
+        f"{session.steps_taken} (t={float(failure.state.vector[0]):.6g} s): call mujoco_reset or restore a "
+        f"snapshot before stepping. {advice(session.model, failure.reason)}"
+    )
+    raise ValueError(session.runtime_error)
 
 
-def _measurements(session, d, keys, p: int) -> dict:
-    m = session.model
-    out = {}
-    if "qpos" in keys:
-        out["qpos"] = _np(d.qpos, p)
-    if "qvel" in keys:
-        out["qvel"] = _np(d.qvel, p)
-    if "ctrl" in keys and m.nu:
-        out["ctrl"] = _np(d.ctrl, p)
-        if np.any(session.ctrl_bias):
-            out["commanded_ctrl"] = _np(d.ctrl - session.ctrl_bias, p)
-    if "sensors" in keys and m.nsensor:
-        out["sensors"] = _sensor_payload(session, d, p)
-    if "sensors_raw" in keys and m.nsensor:
-        out["sensors_raw"] = _sensor_payload(session, d, p, raw=True)
-    if "bodies" in keys:
-        out["bodies"] = _body_payload(m, d, p)
-    if "contacts" in keys:
-        out["contacts"] = _contact_payload(m, d, p)
-    return out
+def _play(session, nsteps: int) -> None:
+    _require_step_ready(session)
+    before: SimState = capture(session.model, session.data)
+    failure = advance(session.model, session.data, nsteps)
+    if failure:
+        _hold(session, replace(failure, state=failure.state or before))
+    session.steps_taken += nsteps
+    session.engine_warning = None
 
 
-def _load_summary(session) -> dict:
-    m = session.model
-    return {
-        "session_id": session.session_id,
-        "source": session.source,
-        "nq": int(m.nq),
-        "nv": int(m.nv),
-        "nu": int(m.nu),
-        "nsensor": int(m.nsensor),
-        "nkey": int(m.nkey),
-        "timestep": float(m.opt.timestep),
-        "joints": _joint_names(m),
-        "actuators": _actuator_names(m),
-        "sensors": _sensor_names(m),
-        "keyframes": _key_names(m),
-    }
+VIEWER = ViewerController(_play)
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Load MuJoCo model",
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=False,
-        openWorldHint=False,
-    ),
-)
+def _check_reply_size(session, blocks, count: int, extra: int, unit: str, remedy: str) -> None:
+    size = count * (P.values_per_state(session.model, blocks) + extra)
+    if size > MAX_REPLY_VALUES:
+        raise ValueError(
+            f"The reply would hold about {size} numbers for {count} {unit}; the limit is {MAX_REPLY_VALUES}. {remedy}"
+        )
+
+
+@mcp.session_tool(ToolAnnotations(
+    title="Load MuJoCo model", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
+))
 def mujoco_load_model(
     sample: Annotated[
         Literal["arm2", "box_drop", "cartpole", "pendulum"] | None, Field(description="Bundled sample scene")
@@ -341,8 +246,8 @@ def mujoco_load_model(
         str | None,
         Field(
             description=(
-                "Path to an MJCF .xml (or compiled .mjb) on the machine running this server, "
-                "e.g. a mujoco_menagerie scene.xml"
+                "Path to an MJCF .xml (or a .mjb compiled by this MuJoCo version) on the machine running "
+                "this server, e.g. a mujoco_menagerie scene.xml"
             )
         ),
     ] = None,
@@ -356,141 +261,48 @@ def mujoco_load_model(
 
     Returns JSON: {session_id, source, nq, nv, nu, nsensor, nkey, timestep,
     joints: [names], actuators: [names], sensors: [names], keyframes: [names]}.
-    The name arrays define the element order of qpos/qvel/ctrl vectors used by every other tool.
-    Next: mujoco_step to advance physics, mujoco_get_state to read, mujoco_model_info for ranges/types.
+    The name arrays define the element order of qpos/qvel/ctrl vectors used by every other tool;
+    ctrl_names is added when some actuator takes several inputs or none. engine_warning appears when
+    the start state itself is unstable. Next: mujoco_step to advance physics, mujoco_get_state to read,
+    mujoco_model_info for ranges/types.
     """
-    given = [x for x in (sample, file_path, xml_string) if x]
-    if len(given) != 1:
-        raise ValueError(
-            "Provide exactly one of sample, file_path, xml_string. "
-            f"Bundled samples: {', '.join(_samples())}."
-        )
-    if sample:
-        path = SAMPLES_DIR / f"{sample}.xml"
-        if not path.is_file():
-            raise ValueError(f"Unknown sample '{sample}'. Available: {', '.join(_samples())}.")
-        loader, arg, source = mujoco.MjModel.from_xml_path, str(path), f"sample:{sample}"
-    elif file_path:
-        path = _resolve_path(file_path)
-        loader = mujoco.MjModel.from_binary_path if path.suffix == ".mjb" else mujoco.MjModel.from_xml_path
-        arg, source = str(path), str(path)
-    else:
-        loader, arg, source = mujoco.MjModel.from_xml_string, xml_string, "xml_string"
-    try:
-        model = loader(arg)
-    except Exception as e:
-        raise ValueError(f"Model load failed: {e}") from e
-    session = REGISTRY.create(model, source, session_id)
-    return _load_summary(session)
+    with REGISTRY.reserve(session_id) as name:
+        model, source = _compile(sample, file_path, xml_string)
+        check_cancelled()
+        session = SimSession(name, model, mujoco.MjData(model), source)
+        reason = attempt(lambda: refresh(model, session.data), session.data, 0)
+        if reason and reason.startswith(ENGINE_ERROR):
+            raise ValueError(f"Model start state cannot be simulated ({reason}). {advice(model, reason)}")
+        session.engine_warning = _start_warning(model, reason)
+        summary = P.load_summary(session)
+        check_cancelled()
+        REGISTRY.add(session)
+    return summary
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Inspect model structure",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Inspect model structure", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_model_info(session_id: str) -> dict:
-    """Detailed structure of a loaded model: joint types/ranges, actuator ctrlranges, sensors, bodies, options.
+    """Detailed structure of a loaded model. Use before choosing ctrl values or interpreting qpos/qvel layout.
 
-    Returns JSON: {session_id, source, sizes: {nq, nv, nu, na, nbody, njnt, ngeom, nsensor, nkey},
-    options: {timestep, gravity, integrator},
+    Returns JSON: {session_id, source, sizes, options: {timestep, gravity, integrator},
     joints: [{name, type, range|null, qpos_adr, dof_adr}],
-    actuators: [{name, ctrlrange|null, gear}],
-    sensors: [{name, type, dim}], bodies: [names], keyframes: [names]}.
-    Use before choosing ctrl values (respect ctrlrange) or interpreting qpos/qvel layout.
+    actuators: [{name, type (motor, position, velocity, ...), target_type, target, ctrlrange|null, gear,
+    kp/kv/gain, forcerange}], where ctrl of a motor is force/torque, of a position or velocity servo its setpoint,
+    sensors: [{name, type, dim}], bodies: [names], geoms: [{name, body, priority, condim, friction}],
+    contact_pairs: [{name, geom1, geom2, friction}], mocap_bodies: [names], cameras: [names], keyframes: [names]}.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
-        return _model_info_payload(session)
+        return P.model_info(session)
 
 
-def _model_info_payload(session) -> dict:
-    m = session.model
-    joints = []
-    for i in range(m.njnt):
-        joints.append(
-            {
-                "name": _name(m, mujoco.mjtObj.mjOBJ_JOINT, i, "joint"),
-                "type": _enum_label(mujoco.mjtJoint, int(m.jnt_type[i]), "mjJNT_"),
-                "range": _np(m.jnt_range[i], 6) if m.jnt_limited[i] else None,
-                "qpos_adr": int(m.jnt_qposadr[i]),
-                "dof_adr": int(m.jnt_dofadr[i]),
-            }
-        )
-    actuators = []
-    for i in range(m.nu):
-        actuators.append(
-            {
-                "name": _name(m, mujoco.mjtObj.mjOBJ_ACTUATOR, i, "actuator"),
-                "ctrlrange": _np(m.actuator_ctrlrange[i], 6) if m.actuator_ctrllimited[i] else None,
-                "gear": float(m.actuator_gear[i][0]),
-            }
-        )
-    sensors = []
-    for i in range(m.nsensor):
-        sensors.append(
-            {
-                "name": _name(m, mujoco.mjtObj.mjOBJ_SENSOR, i, "sensor"),
-                "type": _enum_label(mujoco.mjtSensor, int(m.sensor_type[i]), "mjSENS_"),
-                "dim": int(m.sensor_dim[i]),
-            }
-        )
-    payload = {
-        "session_id": session.session_id,
-        "source": session.source,
-        "sizes": {
-            "nq": int(m.nq),
-            "nv": int(m.nv),
-            "nu": int(m.nu),
-            "na": int(m.na),
-            "nbody": int(m.nbody),
-            "njnt": int(m.njnt),
-            "ngeom": int(m.ngeom),
-            "nsensor": int(m.nsensor),
-            "nkey": int(m.nkey),
-        },
-        "options": {
-            "timestep": float(m.opt.timestep),
-            "gravity": _np(m.opt.gravity, 6),
-            "integrator": _enum_label(mujoco.mjtIntegrator, int(m.opt.integrator), "mjINT_"),
-        },
-        "joints": joints,
-        "actuators": actuators,
-        "sensors": sensors,
-        "bodies": [_name(m, mujoco.mjtObj.mjOBJ_BODY, i, "body") for i in range(m.nbody)],
-        "geoms": [
-            {"name": _name(m, mujoco.mjtObj.mjOBJ_GEOM, i, "geom"),
-             "body": _name(m, mujoco.mjtObj.mjOBJ_BODY, int(m.geom_bodyid[i]), "body"),
-             "priority": int(m.geom_priority[i]), "condim": int(m.geom_condim[i]),
-             "friction": _np(m.geom_friction[i], 9)} for i in range(m.ngeom)
-        ],
-        "contact_pairs": [
-            {"name": _name(m, mujoco.mjtObj.mjOBJ_PAIR, i, "pair"),
-             "geom1": _name(m, mujoco.mjtObj.mjOBJ_GEOM, int(m.pair_geom1[i]), "geom"),
-             "geom2": _name(m, mujoco.mjtObj.mjOBJ_GEOM, int(m.pair_geom2[i]), "geom"),
-             "friction": _np(m.pair_friction[i], 9)} for i in range(m.npair)
-        ],
-        "mocap_bodies": [_name(m, mujoco.mjtObj.mjOBJ_BODY, i, "body")
-                         for i in range(m.nbody) if m.body_mocapid[i] >= 0],
-        "cameras": _camera_names(m),
-        "keyframes": _key_names(m),
-    }
-    return payload
-
-
-@tool(
-    annotations=ToolAnnotations(
-        title="Reset simulation",
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Reset simulation", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_reset(
     session_id: str,
     keyframe: Annotated[
@@ -507,47 +319,34 @@ def mujoco_reset(
     Returns the post-reset state JSON (same shape as mujoco_get_state).
     """
     session = REGISTRY.get(session_id)
-    with session.lock:
-        m, d = session.model, session.data
-        if keyframe is None and session.experiment_initial_state is not None:
-            mujoco.mj_resetData(m, d)
-            E.restore_integration(m, d, session.experiment_initial_state)
-        elif keyframe is None:
-            mujoco.mj_resetData(m, d)
-        else:
+    with session.lock, session.transaction():
+        model, data = session.model, session.data
+        reason = None
+        if keyframe is not None:
             if isinstance(keyframe, str):
-                kid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, keyframe)
-                if kid < 0:
-                    raise ValueError(
-                        f"Unknown keyframe '{keyframe}'. Keyframes: {', '.join(_key_names(m)) or 'none'}."
-                    )
-            else:
-                kid = keyframe
-                if not 0 <= kid < m.nkey:
-                    raise ValueError(f"Keyframe index {kid} out of range; model has {m.nkey} keyframe(s).")
-            mujoco.mj_resetDataKeyframe(m, d, kid)
-            d.ctrl[:] += session.ctrl_bias
-        session.steps_taken = 0
-        session.running = False
+                keyframe = session.names.index("key", keyframe)
+            elif not 0 <= keyframe < model.nkey:
+                raise ValueError(f"Keyframe index {keyframe} out of range; model has {model.nkey} keyframe(s).")
+            mujoco.mj_resetDataKeyframe(model, data, keyframe)
+            data.ctrl[:] += session.ctrl_bias
+            _evaluate(session, "This keyframe")
+        elif session.experiment_start is not None:
+            reason = session.load(session.experiment_start)
+        else:
+            mujoco.mj_resetData(model, data)
+            reason = attempt(lambda: refresh(model, data), data, 0)
+        session.engine_warning = _start_warning(model, reason)
+        session.steps_taken = session.state_revision = 0
+        session.running = session.guard_triggered = False
         session.run_generation += 1
         session.runtime_error = None
-        session.guard_triggered = False
-        session.last_guard = None
-        session.state_revision = 0
-        if keyframe is not None or session.experiment_initial_state is None:
-            mujoco.mj_forward(m, d)
-        return _state_payload(session, None, precision)
+        return P.state_payload(session, None, precision)
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Step physics",
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=False,
-        openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Step physics", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
+))
 def mujoco_step(
     session_id: str,
     nsteps: Annotated[
@@ -561,33 +360,30 @@ def mujoco_step(
 
     Returns the post-step state JSON: {session_id, time, steps_taken, qpos, qvel, ctrl, sensors, ...}
     filtered by `include`. Batch steps in one call (e.g. nsteps=500 for 1s at timestep 0.002)
-    instead of many single-step calls. Errors and suggests mujoco_reset if the state diverges.
+    instead of many single-step calls. If the state diverges, the error names the failing step, the
+    session is held at the last good state, and stepping needs mujoco_reset or a snapshot first.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
-        if session.running:
-            raise ValueError("Session is running. Call mujoco_set_running with running=false before stepping.")
+        _require_paused(session, "stepping")
         _require_step_ready(session)
-        # Reject invalid output selections before changing controls or time.
-        if include is not None and any(k not in ALLOWED_INCLUDE for k in include):
-            raise ValueError(f"Unknown include key(s). Allowed: {list(ALLOWED_INCLUDE)}.")
-        if ctrl is not None:
-            _apply_ctrl(session, ctrl)
-        _advance(session, nsteps)
-        out = _state_payload(session, include, precision)
-        out["steps_taken"] = session.steps_taken
-        return out
+        P.check_blocks(include)
+        with session.transaction():
+            if ctrl is not None:
+                _apply_ctrl(session, ctrl)
+            failure = advance(session.model, session.data, nsteps)
+            _refuse_bad_start(session, failure)
+            if failure is None:
+                session.steps_taken += nsteps
+                session.engine_warning = None
+                return P.state_payload(session, include, precision)
+        _hold(session, failure)
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Read simulation state",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Read simulation state", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_get_state(
     session_id: str,
     include: IncludeArg = None,
@@ -595,24 +391,20 @@ def mujoco_get_state(
 ) -> dict:
     """Read the current state of a session without advancing physics.
 
-    Returns JSON with the requested blocks: qpos/qvel/ctrl (vectors in model order),
-    sensors ({name: value}), bodies ({name: {pos, quat}} world-frame), contacts
+    Returns JSON: {session_id, time, steps_taken, running, viewer_open, runtime_error, guard_triggered}
+    plus the requested blocks: qpos/qvel/ctrl (vectors in model order), sensors ({name: value}),
+    sensors_raw (without configured noise), bodies ({name: {pos, quat}} world-frame), contacts
     ({ncon, listed, contacts: [{geom1, geom2, pos, dist, normal_force}]}, capped at 20).
     """
     session = REGISTRY.get(session_id)
     with session.lock:
-        return _state_payload(session, include, precision)
+        return P.state_payload(session, include, precision)
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Set simulation state",
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Set simulation state", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_set_state(
     session_id: str,
     qpos: Annotated[
@@ -627,83 +419,65 @@ def mujoco_set_state(
     """Overwrite parts of a session's state (qpos, qvel, ctrl, time), then recompute derived quantities.
 
     Only provided fields change. Runs mj_forward so sensors/body poses reflect the new state
-    without advancing time. Returns the resulting state JSON. Useful for setting initial
-    conditions or visual replay. Use snapshots, not rounded state views, for exact continuation.
+    without advancing time. Returns the resulting state JSON; a state the engine cannot simulate is
+    refused. Useful for setting initial conditions or visual replay. Use snapshots, not rounded state
+    views, for exact continuation.
     """
     session = REGISTRY.get(session_id)
-    with session.lock:
-        m, d = session.model, session.data
-        # Validate every requested field before changing any part of the state.
-        pending = {}
-        if qpos is not None:
-            if len(qpos) != m.nq:
-                raise ValueError(f"qpos has length {len(qpos)} but nq is {m.nq}.")
-            arr = np.asarray(qpos, dtype=float)
-            if arr.shape != (m.nq,) or not np.all(np.isfinite(arr)):
-                raise ValueError("qpos contains non-finite values.")
-            pending["qpos"] = arr
-        if qvel is not None:
-            if len(qvel) != m.nv:
-                raise ValueError(f"qvel has length {len(qvel)} but nv is {m.nv}.")
-            arr = np.asarray(qvel, dtype=float)
-            if arr.shape != (m.nv,) or not np.all(np.isfinite(arr)):
-                raise ValueError("qvel contains non-finite values.")
-            pending["qvel"] = arr
+    with session.lock, session.transaction():
+        model, data = session.model, session.data
+        for name, values, count in (("qpos", qpos, "nq"), ("qvel", qvel, "nv")):
+            if values is None:
+                continue
+            if len(values) != getattr(model, count):
+                raise ValueError(f"{name} has length {len(values)} but {count} is {getattr(model, count)}.")
+            if not np.all(np.isfinite(values)):
+                raise ValueError(f"{name} contains non-finite values.")
+            getattr(data, name)[:] = values
         if ctrl is not None:
-            pending["ctrl"] = _ctrl_values(session, ctrl)
+            _apply_ctrl(session, ctrl)
         if time is not None:
             if not np.isfinite(time):
                 raise ValueError("time must be finite")
-        for name, values in pending.items():
-            getattr(d, name)[:] = values
-        if time is not None:
-            d.time = float(time)
+            data.time = float(time)
+        _evaluate(session, "This state")
         session.state_revision += 1
-        mujoco.mj_forward(m, d)
-        return _state_payload(session, None, precision)
+        return P.state_payload(session, None, precision)
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="List sessions",
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="List sessions", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_list_sessions() -> dict:
     """List all active simulation sessions.
 
-    Returns JSON: {count, sessions: [{session_id, source, time, steps_taken, nq, nu}]}.
+    Returns JSON: {count, sessions: [{session_id, source, time, steps_taken, nq, nu, running,
+    viewer_open, busy, runtime_error, guard_triggered}]}. busy means a call on that session has not
+    finished, so its time and steps_taken may still change.
     """
-    items = []
-    for s in REGISTRY.list():
-        with s.lock:
-            items.append({
-                "session_id": s.session_id,
-                "source": s.source,
-                "time": round(float(s.data.time), 5),
-                "steps_taken": s.steps_taken,
-                "nq": int(s.model.nq),
-                "nu": int(s.model.nu),
-                "running": s.running,
-                "viewer_open": s.viewer_open,
-                "runtime_error": s.runtime_error,
-                "guard_triggered": s.guard_triggered,
-            })
-    return {"count": len(items), "sessions": items}
+    sessions = [
+        {
+            "session_id": s.session_id,
+            "source": s.source,
+            "time": P.rounded(s.data.time, 5),
+            "steps_taken": s.steps_taken,
+            "nq": int(s.model.nq),
+            "nu": int(s.model.nu),
+            "running": s.running,
+            "viewer_open": s.viewer_open,
+            "busy": is_busy(s.session_id),
+            **P.health(s),
+        }
+        for s in REGISTRY.list()
+    ]
+    return {"count": len(sessions), "sessions": sessions}
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Close session",
-        readOnlyHint=False,
-        destructiveHint=True,
-        idempotentHint=False,
-        openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Close session", readOnlyHint=False, destructiveHint=True,
+    idempotentHint=False, openWorldHint=False,
+))
 def mujoco_close_session(session_id: str) -> dict:
     """Close a session and free its model and data. The session_id becomes invalid immediately.
 
@@ -716,18 +490,17 @@ def mujoco_close_session(session_id: str) -> dict:
     return {"closed": session_id, "remaining": [s.session_id for s in REGISTRY.list()]}
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Open MuJoCo viewer", readOnlyHint=False, destructiveHint=False,
-        idempotentHint=True, openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Open MuJoCo viewer", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_open_viewer(session_id: str) -> dict:
     """Open a native MuJoCo window sharing this session's model and state.
 
     Starts paused; call mujoco_step or mujoco_set_running next. One window per
     server: close the current viewer before displaying another session. This
     opens a new controlled window; it does not attach to the standalone DMG app.
+    Needs a desktop session on the server's machine; without one use mujoco_render.
     On macOS launch the server via start.sh or mjpython.
     """
     session = REGISTRY.get(session_id)
@@ -736,29 +509,25 @@ def mujoco_open_viewer(session_id: str) -> dict:
         VIEWER.close(session_id)
         raise ValueError(f"Session '{session_id}' was closed while its viewer was opening.")
     with session.lock:
-        return _state_payload(session, None, 5)
+        return P.state_payload(session, None, 5)
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Close MuJoCo viewer", readOnlyHint=False, destructiveHint=False,
-        idempotentHint=True, openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Close MuJoCo viewer", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_close_viewer(session_id: str) -> dict:
     """Close this session's window and pause playback, keeping its state loaded."""
     session = REGISTRY.get(session_id)
     VIEWER.close(session_id)
     with session.lock:
-        return _state_payload(session, None, 5)
+        return P.state_payload(session, None, 5)
 
 
-@tool(
-    annotations=ToolAnnotations(
-        title="Play or pause MuJoCo", readOnlyHint=False, destructiveHint=False,
-        idempotentHint=True, openWorldHint=False,
-    ),
-)
+@mcp.session_tool(ToolAnnotations(
+    title="Play or pause MuJoCo", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
+))
 def mujoco_set_running(session_id: str, running: bool, ctrl: CtrlArg = None) -> dict:
     """Play/pause the visible session at approximately real-time speed.
 
@@ -768,32 +537,39 @@ def mujoco_set_running(session_id: str, running: bool, ctrl: CtrlArg = None) -> 
     appears in runtime_error; call mujoco_reset to recover.
     """
     session = REGISTRY.get(session_id)
-    with session.lock:
+    with session.lock, session.transaction():
         if running and not session.viewer_open:
             raise ValueError("Open a viewer first with mujoco_open_viewer.")
-        if running and session.runtime_error:
-            raise ValueError(f"Call mujoco_reset before playing again: {session.runtime_error}")
         if running:
             _require_step_ready(session)
         if ctrl is not None:
             _apply_ctrl(session, ctrl)
+            _evaluate(session, "This state")
         if session.running != running:
             session.run_generation += 1
         session.running = running
-        return _state_payload(session, None, 5)
+        return P.state_payload(session, None, 5)
 
 
-@tool(annotations=ToolAnnotations(
-    title="Step with per-step contact force guard", readOnlyHint=False,
-    destructiveHint=False, idempotentHint=False, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Step with per-step contact force guard", readOnlyHint=False, destructiveHint=False,
+    idempotentHint=False, openWorldHint=False,
 ))
 def mujoco_step_guarded(
     session_id: str,
-    body_name: str,
-    force_limit: Annotated[float, Field(gt=0)],
+    body_name: BodyArg,
+    force_limit: Annotated[float, Field(gt=0, description="Stop threshold on the summed contact load, N")],
     nsteps: Annotated[int, Field(ge=1, le=10000)] = 20,
     ctrl: CtrlArg = None,
-    record_every: Annotated[int, Field(ge=0, le=10000)] = 0,
+    record_every: Annotated[
+        int, Field(ge=0, le=10000, description="Record a trace frame every N steps; 0 returns no trace")
+    ] = 0,
+    trace_include: Annotated[
+        list[StateBlock] | None,
+        Field(description="State blocks in each trace frame (default: qpos, qvel, sensors); fewer blocks "
+                          "make a shorter reply"),
+    ] = None,
+    precision: PrecisionArg = 9,
 ) -> dict:
     """Advance a paused session, measuring all contacts after every physics step.
 
@@ -802,58 +578,65 @@ def mujoco_step_guarded(
     forces do not cancel. World-frame resultant force and torque are also returned.
     The guard detects an exceedance, it cannot guarantee zero overshoot. No hard
     real-time or physical safety certification is implied. A tripped session is
-    latched until reset or snapshot restore. Optional record_every samples a JSON
-    trace every N steps (0 disables; maximum 2000 frames). Initial, terminal and
-    trip states are always captured; peak_force_N tracks all steps, not samples.
+    latched until reset or snapshot restore. With record_every the reply adds trace
+    (frames of {time, steps_taken, wrench, peak_force_N, guard_triggered} plus trace_include
+    blocks), trace_hash and provenance. Initial, terminal and trip states are always
+    captured (maximum 2000 frames); peak_force_N tracks all steps, not samples.
     Persist returned trace/provenance in the consuming project for replay/evidence.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
-        if session.running:
-            raise ValueError("Pause the session before guarded stepping")
+        _require_paused(session, "guarded stepping")
         _require_step_ready(session)
         if not 1 <= nsteps <= 10000 or not np.isfinite(force_limit) or force_limit <= 0:
             raise ValueError("nsteps must be 1..10000 and force_limit must be finite and positive")
-        if not 0 <= record_every <= 10000 or (record_every and 1 + (nsteps + record_every - 1) // record_every > 2000):
-            raise ValueError("Trace is limited to 2000 frames; increase record_every")
-        contact_wrench(session.model, session.data, body_name)  # Validate before changing ctrl.
-        if ctrl is not None:
-            _apply_ctrl(session, ctrl)
-        trace = []
+        if not 0 <= record_every <= 10000:
+            raise ValueError("record_every must be 0..10000")
+        blocks = P.check_blocks(trace_include, default=TRACE_INCLUDE)
+        frames = 1 + (nsteps + record_every - 1) // record_every if record_every else 0
+        if frames > MAX_FRAMES:
+            raise ValueError(f"Trace is limited to {MAX_FRAMES} frames, not {frames}; increase record_every")
+        _check_reply_size(
+            session, blocks, frames, FRAME_VALUES, "frames",
+            "Increase record_every, lower nsteps, or choose fewer blocks with trace_include.",
+        )
+        load = ContactLoad(session.model, session.names, body_name)
+        trace, first = [], session.steps_taken
 
-        def increment():
-            session.steps_taken += 1
+        def record(wrench, peak, executed):
+            session.steps_taken = first + executed
+            trace.append({
+                "time": P.rounded(session.data.time, precision),
+                "steps_taken": session.steps_taken,
+                **P.measurements(session, session.data, blocks, precision),
+                "wrench": wrench, "peak_force_N": peak, "guard_triggered": peak > force_limit,
+            })
 
-        def record(wrench, peak):
-            frame = _state_payload(session, ["qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies"], 9)
-            frame.update(steps_taken=session.steps_taken, wrench=wrench, peak_force_N=peak)
-            trace.append(frame)
-
-        try:
-            guard = guarded_step(session.model, session.data, nsteps, body_name, force_limit,
-                                 on_step=increment, on_sample=record if record_every else None,
-                                 record_every=record_every)
-        except Exception as exc:
-            session.runtime_error = str(exc)
-            raise
-        session.guard_triggered = guard["tripped"]
-        session.last_guard = guard
-        out = _state_payload(session, ["qpos", "qvel", "ctrl", "sensors"], 9)
-        out["guard"] = guard
-        out["steps_taken"] = session.steps_taken
-        if record_every:
-            trace[-1]["guard_triggered"] = session.guard_triggered
-            out["trace"] = trace
-            out["provenance"] = E.provenance(session)
-            out["trace_hash"] = E.digest(trace)
-        return out
+        with session.transaction():
+            if ctrl is not None:
+                _apply_ctrl(session, ctrl)
+            _evaluate(session, "This state")
+            guard, failure = guarded_step(
+                session.model, session.data, nsteps, load, force_limit,
+                on_sample=record if record_every else None, record_every=record_every,
+            )
+            session.steps_taken = first
+            if failure is None:
+                session.steps_taken += guard["executed_steps"]
+                session.guard_triggered = guard["tripped"]
+                session.engine_warning = None
+                out = {**P.state_payload(session, None, precision), "guard": guard}
+                if record_every:
+                    out.update(trace=trace, trace_hash=E.digest(trace), provenance=E.provenance(session))
+                return out
+        _hold(session, failure)
 
 
-@tool(annotations=ToolAnnotations(
-    title="Read body contact wrench", readOnlyHint=True,
-    destructiveHint=False, idempotentHint=True, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Read body contact wrench", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
 ))
-def mujoco_get_wrench(session_id: str, body_name: str) -> dict:
+def mujoco_get_wrench(session_id: str, body_name: BodyArg) -> dict:
     """Measure ALL external contacts on a non-world body and its descendants.
 
     Raw resultant force (N) and torque (N m) are in world axes. Torque is about
@@ -863,18 +646,21 @@ def mujoco_get_wrench(session_id: str, body_name: str) -> dict:
     """
     session = REGISTRY.get(session_id)
     with session.lock:
-        out = contact_wrench(session.model, session.data, body_name)
+        wrench = ContactLoad(session.model, session.names, body_name).measure(session.data)
         sigma = session.experiment.get("wrench_force_noise_std", 0)
         noise = E.observation_noise(session, f"wrench:{body_name}", 3, sigma)
-        out.update(session_id=session_id, time=float(session.data.time), source_type="sim",
-                   torque_reference="body origin; world axes", body_name=body_name,
-                   observed_force_xyz_N=(np.array(out["force_xyz_N"]) + noise).tolist())
-        return out
+        return {
+            **wrench, "session_id": session_id, "time": P.rounded(session.data.time, 12),
+            "steps_taken": session.steps_taken, "source_type": "sim",
+            "torque_reference": "body origin; world axes", "body_name": body_name,
+            "observed_force_xyz_N": (np.array(wrench["force_xyz_N"]) + noise).tolist(),
+            **P.health(session),
+        }
 
 
-@tool(annotations=ToolAnnotations(
-    title="Configure reproducible experiment", readOnlyHint=False,
-    destructiveHint=True, idempotentHint=True, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Configure reproducible experiment", readOnlyHint=False, destructiveHint=True,
+    idempotentHint=True, openWorldHint=False,
 ))
 def mujoco_configure_experiment(session_id: str, config: E.ExperimentConfig) -> dict:
     """Configure generic trial conditions and reset to the realized seeded start.
@@ -887,17 +673,19 @@ def mujoco_configure_experiment(session_id: str, config: E.ExperimentConfig) -> 
     physical state and force guarding remain raw. Missing options return to model
     defaults. Repeating the same config reproduces initial conditions. metadata
     stores caller tags such as trial_id/param_version, without enforcing policy.
+    Returns {state, provenance}; notes lists contacts where a requested friction has
+    no effect because the other geom's larger or higher-priority value wins.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
-        config = E.ExperimentConfig.model_validate(config)
-        E.configure(session, config)
-        return {"state": _state_payload(session, None, 9), "provenance": E.provenance(session)}
+        notes = E.configure(session, E.ExperimentConfig.model_validate(config))
+        out = {"state": P.state_payload(session, None, 9), "provenance": E.provenance(session)}
+        return {**out, "notes": notes} if notes else out
 
 
-@tool(annotations=ToolAnnotations(
-    title="Read simulation provenance", readOnlyHint=True,
-    destructiveHint=False, idempotentHint=True, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Read simulation provenance", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
 ))
 def mujoco_get_provenance(session_id: str) -> dict:
     """Return compiled-model SHA-256, engine/server versions, code hash and experiment config.
@@ -910,40 +698,41 @@ def mujoco_get_provenance(session_id: str) -> dict:
         return E.provenance(session)
 
 
-@tool(annotations=ToolAnnotations(
-    title="Get full integration snapshot", readOnlyHint=True,
-    destructiveHint=False, idempotentHint=True, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Get full integration snapshot", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
 ))
 def mujoco_get_snapshot(session_id: str) -> dict:
-    """Get unrounded mjSTATE_INTEGRATION plus step/noise counters and guard status.
+    """Get unrounded mjSTATE_INTEGRATION plus step/noise counters, guard status and a checksum.
 
     Includes act, warm-start, applied forces, mocap and other integration inputs,
-    beyond qpos/qvel. Persist this JSON in your project. Pause before capture.
+    beyond qpos/qvel. Persist this JSON unchanged in your project. Pause before capture.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
         return E.snapshot(session)
 
 
-@tool(annotations=ToolAnnotations(
-    title="Restore integration snapshot", readOnlyHint=False,
-    destructiveHint=True, idempotentHint=True, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Restore integration snapshot", readOnlyHint=False, destructiveHint=True,
+    idempotentHint=True, openWorldHint=False,
 ))
 def mujoco_restore_snapshot(session_id: str, snapshot: E.Snapshot) -> dict:
     """Restore a paused session; requires identical compiled model, config and engine version.
 
     Restores exact integration state, step/noise counters and guard status. A
     snapshot taken before a force stop clears the latch; a tripped one retains it.
+    A snapshot whose content no longer matches its checksum is refused.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
         E.restore_snapshot(session, E.Snapshot.model_validate(snapshot))
-        return _state_payload(session, None, 9)
+        return P.state_payload(session, None, 9)
 
 
-@tool(annotations=ToolAnnotations(
-    title="Compare candidate controls", readOnlyHint=True,
-    destructiveHint=False, idempotentHint=True, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Compare candidate controls", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
 ))
 def mujoco_rollout(
     session_id: str,
@@ -951,7 +740,8 @@ def mujoco_rollout(
         list[list[list[float] | dict[str, float]]],
         Field(min_length=1, max_length=MAX_CANDIDATES, description=(
             "Control sequences to compare. Each is a list of segments; each segment is a full ctrl "
-            "vector or {actuator_name: value}, where unnamed actuators keep the previous segment's value"
+            "vector or {actuator_name: value}, where unnamed actuators keep the previous segment's value. "
+            "Example for one actuator, two candidates, the first with two segments: [[[0.1],[0.2]],[[0.3]]]"
         )),
     ],
     hold_steps: Annotated[int, Field(ge=1, le=100000, description="Physics steps each segment is held")] = 50,
@@ -968,40 +758,45 @@ def mujoco_rollout(
     per segment. Sensors are noise-free and no force limit applies: execute contact-sensitive
     choices with mujoco_step_guarded.
     Returns {start_time, hold_steps, results: [{index, executed_steps, diverged: reason|null, time, ...}]};
-    a diverged candidate reports no state.
+    a diverged candidate reports diverged_at (simulation time) and no state. clamped_segments lists
+    segments whose ctrl the engine clamps to ctrlrange.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
-        if session.running:
-            raise ValueError("Pause the session before a rollout")
+        _require_paused(session, "a rollout")
         _require_step_ready(session)
-        keys = ("qpos", "qvel", "sensors_raw") if include is None else tuple(include)
-        if any(k not in ROLLOUT_INCLUDE for k in keys):
-            raise ValueError(f"Unknown include key(s). Allowed: {list(ROLLOUT_INCLUDE)}.")
+        blocks = P.check_blocks(include, ROLLOUT_INCLUDE, ("qpos", "qvel", "sensors_raw"))
         if not 1 <= len(candidates) <= MAX_CANDIDATES or not all(candidates) or hold_steps < 1:
             raise ValueError(f"Provide 1..{MAX_CANDIDATES} non-empty candidates and a positive hold_steps")
         total = hold_steps * sum(len(c) for c in candidates)
         if total > MAX_TOTAL_STEPS:
             raise ValueError(f"Rollout needs {total} physics steps; the limit is {MAX_TOTAL_STEPS}")
+        _check_reply_size(
+            session, blocks, len(candidates), 0, "candidates", "Send fewer candidates or choose fewer include blocks.",
+        )
         sequences = []
         for candidate in candidates:
-            current, sequence = session.data.ctrl.copy(), []
+            current, sequence = session.data.ctrl, []
             for segment in candidate:
                 current = _ctrl_values(session, segment, current)
                 sequence.append(current)
             sequences.append(sequence)
 
-        def summarize(d):
-            return {"time": round(float(d.time), precision), **_measurements(session, d, keys, precision)}
+        def summarize(data):
+            return {"time": P.rounded(data.time, precision), **P.measurements(session, data, blocks, precision)}
 
         results = rollout(session.model, session.data, sequences, hold_steps, summarize)
-        return {"session_id": session_id, "start_time": round(float(session.data.time), precision),
+        for result, sequence in zip(results, sequences):
+            clamped = [i for i, ctrl in enumerate(sequence) if session.controls.clamped(ctrl) is not None]
+            if clamped:
+                result["clamped_segments"] = clamped
+        return {"session_id": session_id, "start_time": P.rounded(session.data.time, precision),
                 "hold_steps": hold_steps, "results": results}
 
 
-@tool(annotations=ToolAnnotations(
-    title="Render scene image", readOnlyHint=True,
-    destructiveHint=False, idempotentHint=True, openWorldHint=False,
+@mcp.session_tool(ToolAnnotations(
+    title="Render scene image", readOnlyHint=True, destructiveHint=False,
+    idempotentHint=True, openWorldHint=False,
 ))
 def mujoco_render(
     session_id: str,
@@ -1016,88 +811,105 @@ def mujoco_render(
     lookat: Annotated[
         list[float] | None, Field(min_length=3, max_length=3, description="Free camera target [x,y,z], meters")
     ] = None,
-    show_contacts: Annotated[bool, Field(description="Overlay contact points and forces")] = False,
+    show_contacts: Annotated[
+        bool, Field(description="Overlay contact points and force arrows, drawn through translucent bodies")
+    ] = False,
 ) -> tuple[dict, ImageContent]:
     """Render the current state offscreen and return a PNG image. No viewer or display is required.
 
     Use to check scene layout, robot pose or contacts visually; read numbers from mujoco_get_state.
-    By default a free camera frames the whole model.
+    The free camera frames the model and follows its moving bodies unless distance or lookat is given.
+    The JSON block returns the view used (azimuth, elevation, distance, lookat) for the next call,
+    out_of_view (bodies too far away to frame), and with show_contacts the arrow scale in m per N.
     """
     session = REGISTRY.get(session_id)
+    orbit = {"azimuth": azimuth, "elevation": elevation, "distance": distance, "lookat": lookat}
+    if any(v is not None and not np.all(np.isfinite(v)) for v in orbit.values()):
+        raise ValueError("Free camera parameters must be finite")
     with session.lock:
-        m = session.model
-        orbit = {"azimuth": azimuth, "elevation": elevation, "distance": distance, "lookat": lookat}
-        if any(v is not None and not np.all(np.isfinite(v)) for v in orbit.values()):
-            raise ValueError("Free camera parameters must be finite")
         if camera is None:
-            view = R.free_camera(m, **orbit)
+            view = FreeCamera(session.model, width / height, **orbit)
+        elif any(v is not None for v in orbit.values()):
+            raise ValueError("azimuth, elevation, distance and lookat apply only when camera is omitted")
         else:
-            if any(v is not None for v in orbit.values()):
-                raise ValueError("azimuth, elevation, distance and lookat apply only when camera is omitted")
-            cameras = _camera_names(m)
-            if camera not in cameras:
-                raise ValueError(f"Unknown camera '{camera}'. Cameras: {', '.join(cameras) or 'none'}.")
-            view = cameras.index(camera)
-        png = R.render(m, session.data, view, width, height, show_contacts)
-        meta = {"session_id": session_id, "time": round(float(session.data.time), 5),
-                "camera": camera or "free", "width": width, "height": height}
+            view = session.names.index("camera", camera)
+        png, details = R.render(session.model, session.data, session.names, view, width, height, show_contacts)
+        meta = {
+            "session_id": session_id, "time": P.rounded(session.data.time, 5), "steps_taken": session.steps_taken,
+            "camera": camera or "free", "width": width, "height": height, **details, **P.health(session),
+        }
     return meta, ImageContent(type="image", data=base64.b64encode(png).decode(), mimeType="image/png")
 
 
-def _transport_security(host: str, allowed_hosts: list[str]) -> TransportSecuritySettings:
-    names = ["127.0.0.1", "localhost", "[::1]", *allowed_hosts]
-    if host not in LOOPBACK_HOSTS and not allowed_hosts:
-        logging.warning(
-            "Listening on %s but only loopback Host headers are accepted; "
-            "pass --allowed-host NAME for each name or address remote clients use.", host,
-        )
-    return TransportSecuritySettings(
-        enable_dns_rebinding_protection=True,
-        allowed_hosts=[h for n in names for h in (n, f"{n}:*")],
-        allowed_origins=[o for n in names for s in ("http", "https") for o in (f"{s}://{n}", f"{s}://{n}:*")],
-    )
-
-
-def main() -> None:
+def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="mujoco-mcp", description="MuJoCo MCP server")
+    parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--allowed-host", action="append", default=[], metavar="NAME",
+    parser.add_argument("--host", help="HTTP listen address (default: 127.0.0.1)")
+    parser.add_argument("--port", type=int, help="HTTP port (default: 8000)")
+    parser.add_argument("--allowed-host", action="append", type=transport.host_name, metavar="NAME",
                         help="Extra Host/Origin name accepted over HTTP, without port (repeatable)")
     startup = parser.add_mutually_exclusive_group()
     startup.add_argument("--sample", choices=_samples(), help="Preload a bundled sample")
     startup.add_argument("--model", help="Preload an MJCF XML or MJB file")
-    parser.add_argument("--session-id", default="main", help="Name for the preloaded session")
+    parser.add_argument("--session-id", help="Name for the preloaded session (default: main)")
     parser.add_argument("--viewer", action="store_true", help="Open the preloaded model (default: pendulum)")
     parser.add_argument("--play", action="store_true", help="Start playback (requires --viewer)")
     args = parser.parse_args()
+    http_only = {"--host": args.host, "--port": args.port, "--allowed-host": args.allowed_host}
+    unused = [flag for flag, value in http_only.items() if value is not None]
+    if unused and args.transport != "streamable-http":
+        parser.error(f"{', '.join(unused)}: only used with --transport streamable-http")
     if args.play and not args.viewer:
         parser.error("--play requires --viewer")
+    if args.session_id is not None and not (args.sample or args.model or args.viewer):
+        parser.error("--session-id: only used with --sample, --model or --viewer")
+    args.session_id = args.session_id or "main"
+    args.host = args.host or "127.0.0.1"
+    args.port = 8000 if args.port is None else args.port
+    try:
+        session_limit()
+        check_session_id(args.session_id)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
+
+
+def _preload(args) -> None:
+    mujoco_load_model(
+        sample=args.sample or (None if args.model else "pendulum"), file_path=args.model, session_id=args.session_id,
+    )
+    if args.viewer:
+        mujoco_open_viewer(args.session_id)
+        if args.play:
+            mujoco_set_running(args.session_id, True)
+    logging.info("Loaded MuJoCo session '%s'", args.session_id)
+
+
+def main() -> None:
+    args = _arguments()
     logging.basicConfig(
-        stream=sys.stderr,
-        level=logging.INFO,
+        stream=sys.stderr, level=logging.INFO, force=True,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    if args.transport == "streamable-http":
-        mcp.settings.host = args.host
-        mcp.settings.port = args.port
-        mcp.settings.transport_security = _transport_security(args.host, args.allowed_host)
+    transport.stop_on_interrupt()
+    code = 1
     try:
         if args.sample or args.model or args.viewer:
-            mujoco_load_model(
-                sample=args.sample or ("pendulum" if not args.model else None),
-                file_path=args.model,
-                session_id=args.session_id,
-            )
-            if args.viewer:
-                mujoco_open_viewer(args.session_id)
-                if args.play:
-                    mujoco_set_running(args.session_id, True)
-            logging.info("Loaded MuJoCo session '%s'", args.session_id)
-        mcp.run(transport=args.transport)
+            _preload(args)
+        if args.transport == "stdio":
+            mcp.run()
+        else:
+            transport.run_http(mcp, args.host, args.port, args.allowed_host or [])
+        code = 0
+    except ValueError as exc:
+        logging.error("%s", exc)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+    except Exception:
+        logging.exception("Server stopped")
     finally:
-        VIEWER.close()
+        transport.leave(VIEWER.close, code)
 
 
 if __name__ == "__main__":
