@@ -15,10 +15,14 @@ UNSET_RGBA = (0.5, 0.5, 0.5, 1.0)
 
 def _visible(model, kind: str, groups) -> np.ndarray:
     rgba, material, group = (getattr(model, f"{kind}_{field}") for field in ("rgba", "matid", "group"))
+    part = np.arange(group.size)
+    if material.size != group.size:
+        part = np.repeat(part, model.flex_elemnum)
     alpha = np.concatenate([model.mat_rgba[:, 3], np.ones(1)])[material]
-    own = (material < 0) | (rgba != UNSET_RGBA).any(axis=1)
+    own = (material < 0) | (rgba != UNSET_RGBA).any(axis=1)[part]
+    solid = np.where(own, rgba[part, 3], alpha) > 0
     shown = np.asarray(groups)[np.clip(group, 0, len(groups) - 1)] != 0
-    return shown & (np.where(own, rgba[:, 3], alpha) > 0)
+    return shown & (np.bincount(part, solid, group.size) > 0)
 
 
 def _site_boxes(model) -> np.ndarray:
@@ -39,18 +43,21 @@ def _corners(positions, rotations, centers, sizes) -> np.ndarray:
     return (positions[:, None] + local @ rotations.reshape(-1, 3, 3).transpose(0, 2, 1)).reshape(-1, 3)
 
 
-def _moving_points(model, data, names: Names, option, scene) -> tuple[np.ndarray, np.ndarray, list[str]]:
+def _moving_points(model, data, names: Names, option, scene, radius: float):
     moving = (model.body_weldid != 0) | (model.body_mocapid[model.body_rootid] >= 0)
-    kind = model.geom_type
-    solid = (kind != mujoco.mjtGeom.mjGEOM_PLANE) & (kind != mujoco.mjtGeom.mjGEOM_HFIELD)
-    geoms = np.flatnonzero(moving[model.geom_bodyid] & solid & _visible(model, "geom", option.geomgroup))
+    kind, size = model.geom_type, model.geom_size[:, :2]
+    plane, field = kind == mujoco.mjtGeom.mjGEOM_PLANE, kind == mujoco.mjtGeom.mjGEOM_HFIELD
+    endless = plane & (size <= 0).any(axis=1)
+    geoms = np.flatnonzero(moving[model.geom_bodyid] & ~endless & _visible(model, "geom", option.geomgroup))
     sites = np.flatnonzero(moving[model.site_bodyid] & _visible(model, "site", option.sitegroup))
-    box = model.geom_aabb[geoms]
+    ground = (plane | field) & (size > radius).any(axis=1)
+    box = np.where(plane[geoms, None], np.pad(size[geoms], ((0, 0), (3, 1))), model.geom_aabb[geoms])
     points = [
         _corners(data.geom_xpos[geoms], data.geom_xmat[geoms], box[:, :3], box[:, 3:]),
         _corners(data.site_xpos[sites], data.site_xmat[sites], np.zeros((sites.size, 3)), _site_boxes(model)[sites]),
     ]
     owners = [np.repeat(model.geom_bodyid[geoms], len(CORNERS)), np.repeat(model.site_bodyid[sites], len(CORNERS))]
+    boxes = geoms.size + sites.size
     for skin in np.flatnonzero(_visible(model, "skin", option.skingroup)):
         first, bones = model.skin_boneadr[skin], model.skin_bonenum[skin]
         bodies = np.repeat(model.skin_bonebodyid[first : first + bones], model.skin_bonevertnum[first : first + bones])
@@ -63,8 +70,13 @@ def _moving_points(model, data, names: Names, option, scene) -> tuple[np.ndarray
         points.append(data.flexvert_xpos[first : first + count])
         owners.append(np.full(count, model.nbody + flex))
     points, owners = np.concatenate(points), np.concatenate(owners)
+    corners = boxes * len(CORNERS)
+    parts = np.concatenate([np.repeat(np.arange(boxes), len(CORNERS)), np.arange(corners, len(points))])
+    followed = np.ones(len(points), dtype=bool)
+    followed[: geoms.size * len(CORNERS)] = np.repeat(~ground[geoms], len(CORNERS))
     finite = np.isfinite(points).all(axis=1)
-    return points[finite], owners[finite], [*names.all("body"), *names.all("flex")]
+    labels = [*names.all("body"), *names.all("flex")]
+    return points[finite], owners[finite], parts[finite], followed[finite], labels
 
 
 class Lens:
@@ -85,16 +97,19 @@ class Lens:
         depth = offset @ self.forward
         scale = np.ones_like(depth) if self.orthographic else depth
         half = self.half_height * scale
+        above = offset @ self.up - self.middle[1] * scale
         across = offset @ np.cross(self.forward, self.up) - self.middle[0] * scale
-        inside = (
-            (depth > self.near) & (depth < self.far)
-            & (np.abs(offset @ self.up - self.middle[1] * scale) <= half)
-            & (np.abs(across) <= half * self.aspect)
-        )
-        return inside, depth, half
+        beyond = np.stack([
+            depth <= self.near, depth >= self.far, above > half, above < -half,
+            across > half * self.aspect, across < -half * self.aspect,
+        ], axis=1)
+        return beyond, depth, half
 
     def contains(self, points: np.ndarray) -> np.ndarray:
-        return self.measure(points)[0]
+        return ~self.measure(points)[0].any(axis=1)
+
+    def misses(self, points: np.ndarray, starts: np.ndarray) -> np.ndarray:
+        return np.logical_and.reduceat(self.measure(points)[0], starts).any(axis=1)
 
 
 class FreeCamera:
@@ -129,6 +144,19 @@ class FreeCamera:
         self.view.distance = MARGIN * radius / self._narrow
         self._aim(radius)
 
+    def _chase(self, points: np.ndarray, parts: np.ndarray, owners: np.ndarray, radius: float) -> None:
+        def around(middle: np.ndarray) -> np.ndarray:
+            reached = np.linalg.norm(points - middle, axis=1) <= REACH * radius
+            return points[np.isin(parts, parts[reached])]
+
+        center = self.view.lookat.copy()
+        near = around(center)
+        if not near.size:
+            strays = around(np.median(points, axis=0))
+            self._fit(strays if strays.size else points[owners == owners[0]])
+        elif not self.lens.contains(near).all():
+            self._fit(np.concatenate([near, center + radius * SPHERE]))
+
     def follow(self, model, data, names: Names, option, scene, aspect: float) -> list[str]:
         view = self.view
         self.lens = lens = Lens(scene, aspect)
@@ -142,17 +170,14 @@ class FreeCamera:
             self._aim(view.distance * self._narrow / MARGIN)
             return []
         self._aim()
-        points, owners, labels = _moving_points(model, data, names, option, scene)
-        if not points.size or lens.contains(points).all():
+        radius = view.distance * self._narrow
+        points, owners, parts, followed, labels = _moving_points(model, data, names, option, scene, radius)
+        if not points.size:
             return []
-        center, radius = view.lookat.copy(), view.distance * self._narrow
-        near = np.linalg.norm(points - center, axis=1) <= REACH * radius
-        if not near.any():
-            near = np.linalg.norm(points - np.median(points, axis=0), axis=1) <= REACH * radius
-            self._fit(points[near if near.any() else owners == owners[0]])
-        elif not lens.contains(points[near]).all():
-            self._fit(np.concatenate([points[near], center + radius * SPHERE]))
-        hidden = np.setdiff1d(owners, owners[lens.contains(points)])
+        if not lens.contains(points[followed]).all():
+            self._chase(points[followed], parts[followed], owners[followed], radius)
+        starts = np.flatnonzero(np.diff(parts, prepend=-1))
+        hidden = np.setdiff1d(owners, owners[starts[~lens.misses(points, starts)]])
         listed = [labels[i] for i in hidden[:MAX_LISTED]]
         return listed + ([f"and {hidden.size - MAX_LISTED} more"] if hidden.size > MAX_LISTED else [])
 

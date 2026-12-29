@@ -52,8 +52,8 @@ def _arrow_scale(model, data, lens: Lens) -> tuple[float, float]:
     if not loaded.any():
         return 0.0, 0.0
     sizes = sizes[loaded]
-    inside, depth, half_height = lens.measure(data.contact.pos[loaded])
-    for shown in (inside, depth > lens.near):
+    beyond, depth, half_height = lens.measure(data.contact.pos[loaded])
+    for shown in (~beyond.any(axis=1), depth > lens.near):
         if shown.any():
             scale = float(ARROW_FRACTION * (half_height[shown] / sizes[shown]).min())
             return (scale if np.isfinite(scale) else 0.0), float(sizes.max())

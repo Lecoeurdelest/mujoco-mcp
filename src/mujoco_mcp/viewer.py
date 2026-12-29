@@ -65,17 +65,19 @@ class ViewerController:
         self._lock = threading.Lock()
         self._session: SimSession | None = None
         self._thread: threading.Thread | None = None
+        self._handle = None
         self._stop = threading.Event()
 
     def open(self, session: SimSession) -> None:
         with self._lock:
-            if self._thread is not None and self._thread.is_alive():
+            if self._thread is not None and self._thread.is_alive() and self._handle.is_running():
                 if self._session is session:
                     return
                 raise ValueError(
                     f"Viewer is displaying '{self._session.session_id}'. "
                     "Call mujoco_close_viewer for that session before opening another."
                 )
+            self._finish()
             if offscreen_backend() == "osmesa":
                 raise ValueError(
                     "MUJOCO_GL=osmesa renders images only and cannot show a window. "
@@ -106,7 +108,7 @@ class ViewerController:
                             ) from exc
                 session.viewer_open = True
                 session.running = False
-            self._session = session
+            self._session, self._handle = session, handle
             self._stop = threading.Event()
             self._thread = threading.Thread(
                 target=self._run,
@@ -122,13 +124,15 @@ class ViewerController:
                 return
             if session_id is not None and self._session.session_id != session_id:
                 return
-            self._stop.set()
-            if self._thread is not None:
-                self._thread.join(timeout=CLOSE_SECONDS)
-                if self._thread.is_alive():
-                    raise RuntimeError("Viewer is still shutting down; retry closing it shortly.")
-            self._thread = None
-            self._session = None
+            self._finish()
+
+    def _finish(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=CLOSE_SECONDS)
+            if self._thread.is_alive():
+                raise RuntimeError("The viewer window is still shutting down; try again shortly.")
+        self._thread = self._handle = self._session = None
 
     def _run(self, session, handle, stop, applied) -> None:
         data = session.data
