@@ -6,6 +6,11 @@ from .names import Names
 
 MAX_PARTNERS = 3
 MAX_NOTES = 10
+MIXING = (
+    ("the larger value", np.maximum),
+    ("the geometric mean", lambda a, b: np.sqrt(a * b)),
+    ("the smaller value", np.minimum),
+)
 REMEDIES = {
     "geom": "Set geom_friction of the other geom too.",
     "flex": "The friction of a flex can only be changed in the model.",
@@ -41,15 +46,21 @@ def _flex_partners(model, geom: int) -> np.ndarray:
     return np.array(partners, dtype=int)
 
 
+def _mixing(model):
+    return MIXING[int(getattr(model.opt, "fricmix", 0))]
+
+
 def _compare(model, geom: int, kind: str, partners: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     fields = ("priority", "condim", "friction")
     priority, condim, friction = (getattr(model, f"{kind}_{field}")[partners] for field in fields)
     own_condim, own_friction = model.geom_condim[geom], model.geom_friction[geom]
     lower, higher = priority < model.geom_priority[geom], priority > model.geom_priority[geom]
     dim = np.select([lower, higher], [own_condim, condim], np.maximum(condim, own_condim))
-    mixed = np.select([lower[:, None], higher[:, None]], [own_friction, friction], np.maximum(friction, own_friction))
+    both = _mixing(model)[1](friction, own_friction)
+    mixed = np.select([lower[:, None], higher[:, None]], [own_friction, friction], both)
     used = dim[:, None] >= np.array([3, 4, 6])
-    return partners[(used & (mixed != own_friction)).any(axis=1)], partners[dim == 1]
+    differs = ~np.isclose(mixed, own_friction, rtol=1e-9, atol=0.0)
+    return partners[(used & differs).any(axis=1)], partners[dim == 1]
 
 
 def _listed(labels: list[str]) -> str:
@@ -70,8 +81,8 @@ def _geom_notes(model, names: Names, name: str, pairs) -> list[str]:
         frictionless += [f"{prefix}'{names.name(kind, i)}'" for i in smooth]
     if overruled:
         notes.append(
-            f"geom_friction of '{name}' does not decide its contacts with {_listed(overruled)}: a contact uses the "
-            f"side with the higher priority, or else the larger value. {' '.join(remedies)}"
+            f"geom_friction of '{name}' alone does not decide its contacts with {_listed(overruled)}: a contact uses "
+            f"the side with the higher priority, or else {_mixing(model)[0]}. {' '.join(remedies)}"
         )
     if frictionless:
         notes.append(

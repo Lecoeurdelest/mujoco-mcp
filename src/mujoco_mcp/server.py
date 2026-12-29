@@ -33,7 +33,6 @@ ROLLOUT_INCLUDE = ("qpos", "qvel", "sensors_raw", "bodies", "contacts")
 TRACE_INCLUDE = ("qpos", "qvel", "sensors")
 MAX_FRAMES = 2000
 MAX_REPLY_VALUES = 200_000
-FRAME_VALUES = 12
 WARNING_CODES = re.compile(r"[a-z]+(, [a-z]+)*")
 
 REGISTRY = SessionRegistry()
@@ -293,14 +292,15 @@ def mujoco_load_model(
 def mujoco_model_info(session_id: str) -> dict:
     """Detailed structure of a loaded model. Use before choosing ctrl values or interpreting qpos/qvel layout.
 
-    Returns JSON: {session_id, source, sizes, options: {timestep, gravity, integrator},
-    joints: [{name, type, range|null, qpos_adr, dof_adr}],
-    actuators: [{name, type (motor, position, velocity, ...), target_type, target, ctrlrange|null, gear,
-    kp/kv/ki/gain, forcerange}], sensors: [{name, type, dim}], bodies: [names],
-    geoms: [{name, body, priority, condim, friction}], contact_pairs: [{name, geom1, geom2, friction}],
-    mocap_bodies: [names], cameras: [names], keyframes: [names]}.
-    ctrl of a motor is force or torque, of a position or velocity servo its setpoint; where the type does not
-    say what ctrl means, input does. An actuator with several controls has ctrl_inputs instead of ctrlrange.
+    Returns sizes, options, joints (type, range, qpos_adr, dof_adr), actuators, sensors, bodies, geoms,
+    contact_pairs, mocap_bodies, cameras and keyframes.
+    An actuator applies gear*force to its target; length and velocity are the target's times gear.
+    Where gain is given, force = gain*u + bias[0] + bias[1]*length + bias[2]*velocity (a list gain is built
+    like bias); u is ctrl or, with dynamics, its integral or filtered value (timeconst in s, limits actrange).
+    ctrl of a position or velocity servo (kp, kv) is the setpoint of that length or velocity, of a muscle its
+    excitation 0..1, of a damper a factor (force = -kv*velocity*ctrl). input, if present, names what ctrl is.
+    delay: seconds until ctrl acts. disabled: true means ctrl has no effect.
+    An actuator with several controls has ctrl_inputs instead of ctrlrange.
     """
     session = REGISTRY.get(session_id)
     with session.lock:
@@ -604,14 +604,12 @@ def mujoco_step_guarded(
         frames = 1 + (nsteps + record_every - 1) // record_every if record_every else 0
         if frames > MAX_FRAMES:
             raise ValueError(f"Trace is limited to {MAX_FRAMES} frames, not {frames}; increase record_every")
-        per_frame = FRAME_VALUES + P.fixed_values(session.model, blocks)
-        shorten = "Increase record_every, lower nsteps, or choose fewer blocks with trace_include."
-        _check_reply_size(frames * per_frame, f"{frames} frames", shorten)
+        shorten = "Nothing was changed. Increase record_every, lower nsteps, or choose fewer blocks with trace_include."
         load = ContactLoad(session.model, session.names, body_name)
-        trace, first, listed = [], session.steps_taken, 0
+        trace, first, fixed, listed = [], session.steps_taken, 0, 0
 
         def record(wrench, peak, executed):
-            nonlocal listed
+            nonlocal fixed, listed
             session.steps_taken = first + executed
             trace.append({
                 "time": P.rounded(session.data.time, precision),
@@ -619,9 +617,10 @@ def mujoco_step_guarded(
                 **P.measurements(session, session.data, blocks, precision),
                 "wrench": wrench, "peak_force_N": peak, "guard_triggered": peak > force_limit,
             })
-            listed += P.contact_values(trace[-1])
-            size = len(trace) * per_frame + listed
-            _check_reply_size(size, f"the first {len(trace)} of {frames} frames", f"Nothing was changed. {shorten}")
+            contacts = P.contact_numbers(trace[-1])
+            fixed = fixed or P.count_numbers(trace[-1]) - contacts
+            listed += contacts
+            _check_reply_size(frames * fixed + listed, f"{frames} frames", shorten)
 
         with session.transaction():
             if ctrl is not None:
@@ -783,9 +782,6 @@ def mujoco_rollout(
         total = hold_steps * sum(len(c) for c in candidates)
         if total > MAX_TOTAL_STEPS:
             raise ValueError(f"Rollout needs {total} physics steps; the limit is {MAX_TOTAL_STEPS}")
-        size, items = len(candidates) * P.fixed_values(session.model, blocks), f"{len(candidates)} candidates"
-        shorten = "Send fewer candidates or choose fewer include blocks."
-        _check_reply_size(size, items, shorten)
         sequences = []
         for candidate in candidates:
             current, sequence = session.data.ctrl, []
@@ -793,16 +789,26 @@ def mujoco_rollout(
                 current = _ctrl_values(session, segment, current)
                 sequence.append(current)
             sequences.append(sequence)
+        clamped = [
+            [i for i, ctrl in enumerate(sequence) if session.controls.clamped(ctrl) is not None]
+            for sequence in sequences
+        ]
 
-        def summarize(data):
-            return {"time": P.rounded(data.time, precision), **P.measurements(session, data, blocks, precision)}
+        def summarize(data, included=blocks):
+            return {"time": P.rounded(data.time, precision), **P.measurements(session, data, included, precision)}
 
+        def check_size(size):
+            shorten = "Send fewer candidates or choose fewer include blocks."
+            _check_reply_size(size, f"{len(candidates)} candidates", shorten)
+
+        now = summarize(session.data, [block for block in blocks if block != "contacts"])
+        expected = {"index": 0, "executed_steps": 0, **now}
+        check_size(len(candidates) * P.count_numbers(expected) + P.count_numbers(clamped))
         results = rollout(session.model, session.data, sequences, hold_steps, summarize)
-        _check_reply_size(size + sum(map(P.contact_values, results)), items, shorten)
-        for result, sequence in zip(results, sequences):
-            clamped = [i for i, ctrl in enumerate(sequence) if session.controls.clamped(ctrl) is not None]
-            if clamped:
-                result["clamped_segments"] = clamped
+        for result, segments in zip(results, clamped):
+            if segments:
+                result["clamped_segments"] = segments
+        check_size(P.count_numbers(results))
         return {"session_id": session_id, "start_time": P.rounded(session.data.time, precision),
                 "hold_steps": hold_steps, "results": results}
 
@@ -836,6 +842,7 @@ def mujoco_render(
     The free camera frames the model and follows its moving bodies unless distance or lookat is given.
     The JSON block returns the view used (azimuth, elevation, distance, lookat) for the next call,
     out_of_view (bodies too far away to frame), and with show_contacts the drawn arrow length in m per N.
+    Geom groups 3 to 5, often collision shapes, are not drawn.
     """
     session = REGISTRY.get(session_id)
     orbit = {"azimuth": azimuth, "elevation": elevation, "distance": distance, "lookat": lookat}

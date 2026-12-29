@@ -3,22 +3,12 @@ import numpy as np
 
 from .actuators import describe
 from .experiments import observation_noise
+from .rounding import rounded
 from .stepping import awake_view
 
 STATE_BLOCKS = ("qpos", "qvel", "ctrl", "sensors", "sensors_raw", "bodies", "contacts")
 DEFAULT_BLOCKS = ("qpos", "qvel", "ctrl", "sensors")
 MAX_CONTACTS_LISTED = 20
-BODY_VALUES = 10
-CONTACT_VALUES = 7
-
-
-def rounded(values, precision: int):
-    exact = np.asarray(values, dtype=float)
-    with np.errstate(over="ignore", invalid="ignore"):
-        result = np.round(exact, precision) + 0.0
-    result = np.where(np.isfinite(result), result, exact)
-    finite = np.isfinite(result)
-    return result.tolist() if finite.all() else np.where(finite, result, None).tolist()
 
 
 def check_blocks(include, allowed=STATE_BLOCKS, default=DEFAULT_BLOCKS) -> tuple[str, ...]:
@@ -29,17 +19,16 @@ def check_blocks(include, allowed=STATE_BLOCKS, default=DEFAULT_BLOCKS) -> tuple
     return blocks
 
 
-def fixed_values(model, blocks) -> int:
-    sensors = model.nsensordata + 2 * model.nsensor
-    sizes = {
-        "qpos": model.nq, "qvel": model.nv, "ctrl": 2 * model.nu, "sensors": sensors, "sensors_raw": sensors,
-        "bodies": BODY_VALUES * (model.nbody - 1),
-    }
-    return sum(sizes.get(block, 0) for block in set(blocks))
+def count_numbers(value) -> int:
+    if isinstance(value, dict):
+        value = value.values()
+    elif not isinstance(value, list):
+        return int(isinstance(value, int | float) and not isinstance(value, bool))
+    return sum(map(count_numbers, value))
 
 
-def contact_values(state: dict) -> int:
-    return CONTACT_VALUES * len(state["contacts"]["contacts"]) if "contacts" in state else 0
+def contact_numbers(state: dict) -> int:
+    return count_numbers(state["contacts"]["contacts"]) if "contacts" in state else 0
 
 
 def _sensors(session, data, precision: int, raw: bool) -> dict:
