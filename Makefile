@@ -13,17 +13,15 @@ PROJECT_RUNNER ?= $(PROJECT_DIR)/run_demo.py
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install lock test test-viewer check \
+.PHONY: help install lock stdio-config \
 	server server-http server-headless project-server project-demo http-client
 
 help:
 	@printf '%s\n' \
 		'Available targets:' \
-		'  make install       Install the project and development dependencies' \
-		'  make test          Run the automated test suite' \
-		'  make test-viewer   Run the real native viewer integration test' \
-		'  make check         Run the standard test suite' \
+		'  make install       Install the project' \
 		'  make server        Start the MCP server over stdio' \
+		'  make stdio-config  Print the client configuration that launches this checkout over stdio' \
 		'  make server-http   Start HTTP server with the pendulum viewer' \
 		'  make server-headless Start HTTP MCP for external projects (no viewer/preloaded model)' \
 		'  make project-server Start HTTP server for PROJECT (default: mini_project)' \
@@ -33,21 +31,16 @@ help:
 		'  make http-client   Check the running HTTP MCP server'
 
 install:
-	$(UV) sync --extra dev
+	$(UV) sync
 
 lock:
 	$(UV) lock
 
-test:
-	$(PYTHON) -m pytest -q
-
-test-viewer:
-	MUJOCO_MCP_TEST_VIEWER=1 $(PYTHON) -m pytest tests/test_viewer_integration.py -q
-
-check: test
-
 server:
-	$(SERVER)
+	@$(SERVER)
+
+stdio-config:
+	@printf '{\n  "mcpServers": {\n    "mujoco": {\n      "command": "%s",\n      "args": ["--viewer", "--sample", "pendulum"]\n    }\n  }\n}\n' "$$(pwd | sed 's/[\\"]/\\&/g')/start.sh"
 
 server-http:
 	$(SERVER) --transport streamable-http --host $(HOST) --port $(PORT) --viewer --sample pendulum
