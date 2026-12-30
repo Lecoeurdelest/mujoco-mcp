@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "mujoco": {
-      "command": "/Users/quyn28654/Documents/personal/mujoco-mcp/start.sh",
+      "command": "/absolute/path/to/mujoco-mcp/start.sh",
       "args": ["--viewer", "--sample", "pendulum"]
     }
   }
