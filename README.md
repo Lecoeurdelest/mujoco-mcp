@@ -53,7 +53,7 @@ To use your own model at startup:
 
 `Ctrl+C` stops the server and closes its viewer. Restart with the same command when needed; no login/background service is installed.
 
-For clients that only support **stdio**, run `make stdio-config` and paste its output into the client's MCP configuration. It holds the absolute launcher path of the checkout you run it in; run it again if you move the project. The client then starts its own independent server and viewer when it connects. `projects/mcp-stdio.json` is that output for the checkout on this Mac.
+For clients that only support **stdio**, run `make stdio-config` and paste its output into the client's MCP configuration. It holds the absolute launcher path of the checkout you run it in; run it again if you move the project. The client then starts its own independent server and viewer when it connects. `projects/mcp-stdio.json` shows the same configuration with a placeholder path.
 
 The launcher automatically uses `mjpython` on macOS, as required by the [native passive viewer](https://mujoco.readthedocs.io/en/stable/python.html#passive-viewer). The DMG app itself does not need to be running.
 
